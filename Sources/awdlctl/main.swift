@@ -23,7 +23,13 @@ let label = (Bundle.main.object(forInfoDictionaryKey: "AWDLHelperLabel") as? Str
     ?? ((Bundle.main.bundleIdentifier ?? "com.example.awdlctl") + ".awdl-helper")
 // A test bed: it registers from wherever AWDLCtl.app is. Keep one copy of it, or macOS can lose track of
 // which copy owns the helper (AWDLInstallLocation).
-let client = AWDLHelperClient(label: label, anywhere: true)
+// Before registering, the client checks that the helper (signed with --identifier <label>) and the app
+// carry awdlctl's own certificate. A real app leaves out allowAdHoc; awdlctl allows an ad-hoc build
+// (scripts/make-test-app.sh -), which works on this Mac only.
+let signature = AWDLHelperSignature.sameCertificate(
+    executable: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/awdl-helper"),
+    identifier: label, bundle: Bundle.main.bundleURL, allowAdHoc: true)
+let client = AWDLHelperClient(label: label, anywhere: true, signature: signature)
 
 func stamp() -> String {
     let f = DateFormatter()

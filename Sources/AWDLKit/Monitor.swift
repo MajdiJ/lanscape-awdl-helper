@@ -11,6 +11,7 @@ import Foundation
 ///
 /// `onUpdate` is called on the monitor's queue: at once for an up/down change, and every second.
 public final class AWDLMonitor: @unchecked Sendable {
+    /// Why `onUpdate` was called: awdl0 or llw0 went up or down, or the once-a-second traffic check.
     public enum Reason: Sendable { case interfaceChanged, tick }
 
     public struct Snapshot: Sendable, Equatable {

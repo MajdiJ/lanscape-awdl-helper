@@ -4,6 +4,7 @@
 // Checks for AWDLPolicy and UsageTracker, driven by a made-up clock. `swift run awdlkit-selftest`
 // (the Command Line Tools have no XCTest). Exits 1 if any check fails.
 
+import AWDLHelperProtocol
 import AWDLKit
 import Foundation
 
@@ -451,6 +452,245 @@ test("install location: only a copy directly in /Applications, writable, not tra
     let client = AWDLHelperClient(label: "com.example.none", bundle: URL(fileURLWithPath: "/tmp/Nowhere.app"))
     check(!client.installed && client.status == .notRegistered, "a copy outside /Applications asked macOS")
     check((try? client.register()) == nil, "a copy outside /Applications registered")
+}
+
+test("install location: near misses") {
+    check(!AWDLInstallLocation.isInstalled(path: "/Applications", readOnly: false), "the folder itself accepted")
+    check(!AWDLInstallLocation.isInstalled(path: "/ApplicationsOld/Example.app", readOnly: false), "a look-alike folder accepted")
+    check(!AWDLInstallLocation.isInstalled(path: "/Volumes/Disk/Applications/Example.app", readOnly: false), "another volume's Applications accepted")
+}
+
+// MARK: - More pure logic
+
+test("defaults: the timings and the in-use rule the README describes") {
+    let t = AWDLPolicy.Timing()
+    check(t.idleGrace == 15 && t.afterUse == 30 && t.minDownInterval == 5, "smart timings \(t)")
+    check(t.restoreDelay == 5 && t.allowFor == 300, "restore / allow timings \(t)")
+    check(t.retryCount == 3 && t.retryWindow == 30, "retry rule \(t)")
+    let r = UsageTracker.Rule()
+    check(r.window == 10 && r.activeSeconds == 3, "in-use rule \(r)")
+}
+
+test("usage: a custom rule") {
+    var u = UsageTracker(rule: .init(window: 5, activeSeconds: 2))
+    let t = Date(timeIntervalSince1970: 0)
+    for s in 0...3 { u.record(at: t.addingTimeInterval(Double(s)), awdlBytes: s == 0 || s == 3 ? 100 : 0, llwBytes: 0) }
+    check(u.inUse(at: t.addingTimeInterval(3)), "2 of 5 s not in use under a 2-of-5 rule")
+    for s in 4...5 { u.record(at: t.addingTimeInterval(Double(s)), awdlBytes: 0, llwBytes: 0) }
+    check(!u.inUse(at: t.addingTimeInterval(5)), "a second 5 s old still counted")
+}
+
+test("usage: feature thresholds, and the peak is one second, not the sum") {
+    var u = UsageTracker()
+    let t = Date(timeIntervalSince1970: 0)
+    u.record(at: t, awdlBytes: 0, llwBytes: 1_000_000)
+    check(u.activity(at: t).likelyFeature == .sidecar, "1 MB on llw0 isn't Sidecar")
+    u.reset()
+    u.record(at: t, awdlBytes: 199_999, llwBytes: 999_999)
+    check(u.activity(at: t).likelyFeature == .nearbyDevices, "just under both thresholds: \(u.activity(at: t).likelyFeature)")
+    u.reset()
+    u.record(at: t, awdlBytes: 200_000, llwBytes: 0)
+    check(u.activity(at: t).likelyFeature == .transfer, "200 KB in a second isn't a transfer")
+    u.reset()
+    u.record(at: t, awdlBytes: 150_000, llwBytes: 0)
+    u.record(at: t.addingTimeInterval(1), awdlBytes: 150_000, llwBytes: 0)
+    let a = u.activity(at: t.addingTimeInterval(1))
+    check(a.awdlBytes == 300_000 && a.awdlPeakPerSecond == 150_000, "sum \(a.awdlBytes), peak \(a.awdlPeakPerSecond)")
+    check(a.likelyFeature == .nearbyDevices, "two 150 KB seconds taken for a transfer")
+}
+
+test("usage: byte counters without a wrap") {
+    let a = AWDLInterfaces.Reading(up: true, bytesIn: 10, bytesOut: 20)
+    let b = AWDLInterfaces.Reading(up: true, bytesIn: 110, bytesOut: 70)
+    check(b.bytes(since: a) == 150, "difference \(b.bytes(since: a))")
+    check(a.bytes(since: a) == 0, "no traffic isn't 0")
+}
+
+test("sessions: the whole fe80::/10 range is link-local, with a two-byte scope") {
+    func address(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> in6_addr {
+        var a = in6_addr()
+        withUnsafeMutableBytes(of: &a) { b in b[0] = b0; b[1] = b1; b[2] = b2; b[3] = b3 }
+        return a
+    }
+    check(AWDLSessions.linkScope(address(0xfe, 0x80, 0x01, 0x02)) == 258, "scope bytes 01 02 aren't interface 258")
+    check(AWDLSessions.linkScope(address(0xfe, 0xbf, 0, 7)) == 7, "febf:: isn't link-local")
+    check(AWDLSessions.linkScope(address(0xfe, 0xc0, 0, 7)) == 0, "fec0:: (site-local) taken for link-local")
+}
+
+test("leave on: never acts, even while active") {
+    var w = World(.leaveOn)
+    w.policy.active = true
+    check(w.step() == nil, "acted in leave on")
+    check(w.run(until: 60).isEmpty, "acted in leave on")
+    check(!w.policy.isManaging && w.policy.phase == .notManaging, "managing in leave on")
+}
+
+test("allow and Pause Now do nothing before managing starts") {
+    var w = World(.smart)
+    w.policy.allow(now: w.date)
+    w.policy.pauseNow()
+    w.policy.active = true
+    check(w.step() == .down, "an allowance from before managing kept AWDL on")
+    check(w.policy.phase == .keptOff, "phase \(w.policy.phase)")
+}
+
+test("always off: wakes during an allowance aren't counted as retries") {
+    var w = World(.alwaysOff)
+    w.policy.active = true
+    w.step()
+    w.now = 10
+    w.policy.allow(now: w.date)
+    w.step()
+    for s in [11.0, 13, 15, 17] {
+        w.now = s
+        w.up = false
+        w.step()
+        w.now = s + 1
+        w.up = true
+        check(w.step() == nil, "acted during an allowance")
+    }
+    check(w.policy.wakeAttempts(now: w.date) == 0, "wakes during an allowance counted")
+}
+
+test("always off: off before managing started → a wake is undone, and left off after") {
+    var w = World(.alwaysOff)
+    w.up = false
+    w.policy.active = true
+    check(w.step() == nil, "acted on AWDL that was already off")
+    w.now = 10
+    w.macOSWakes()
+    check(w.actions.count == 1 && w.actions[0].1 == .down, "wake not undone: \(w.actions)")
+    w.policy.active = false
+    check(w.run(until: 30).isEmpty, "turned on AWDL that was off before managing")
+    check(!w.policy.isManaging, "still managing")
+}
+
+test("mode change: smart → always off undoes an in-use wake at once") {
+    var w = World(.smart)
+    w.policy.active = true
+    w.step()
+    w.now = 100
+    w.inUse = true
+    w.macOSWakes()
+    check(w.policy.phase == .inUse, "phase \(w.policy.phase)")
+    w.policy.mode = .alwaysOff
+    w.now = 101
+    check(w.step() == .down, "always off left an in-use AWDL on")
+}
+
+test("restore: switching to leave on during the restore wait restores at once") {
+    var w = World(.smart)
+    w.policy.active = true
+    w.step()
+    w.now = 50
+    w.policy.active = false
+    w.step()
+    w.now = 51
+    w.policy.mode = .leaveOn
+    check(w.step() == .up, "waited out the delay after switching to leave on")
+    check(!w.policy.isManaging, "still managing")
+}
+
+test("helper client: status names and error text") {
+    check(AWDLHelperClient.describe(.enabled) == "enabled", "enabled")
+    check(AWDLHelperClient.describe(.requiresApproval) == "requiresApproval", "requiresApproval")
+    check(AWDLHelperError.notEnabled("requiresApproval").description.contains("requiresApproval"), "status missing from the error")
+    check(AWDLHelperError.helper("ifconfig exited with 1").description.contains("ifconfig exited with 1"), "the helper's message missing")
+}
+
+// MARK: - Signing requirements (audit: the helper checked before registering; the helper's own requirement)
+
+test("requirements: the client requirement the helper builds") {
+    check(AWDLRequirement.client(team: "ABCDE12345", bundleID: "com.example.app")
+          == "anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\" and identifier \"com.example.app\"",
+          "team requirement not in the format build scripts write")
+    check(AWDLRequirement.client(team: nil, bundleID: "dev.lanscape.app.dev") == "identifier \"dev.lanscape.app.dev\"",
+          "ad-hoc requirement")
+    check(AWDLRequirement.client(team: "abcde12345", bundleID: "com.example.app") == nil, "lower-case team accepted")
+    check(AWDLRequirement.client(team: "ABCDE1234", bundleID: "com.example.app") == nil, "9-character team accepted")
+    check(AWDLRequirement.client(team: "ABCDE12345", bundleID: "x\" or identifier \"y") == nil, "quote in bundle id accepted")
+    check(AWDLRequirement.client(team: "ABCDE12345", bundleID: "") == nil, "empty bundle id accepted")
+    check(AWDLRequirement.client(team: "ABCDE12345", bundleID: "a b") == nil, "space in bundle id accepted")
+}
+
+test("requirements: same certificate, for the helper file") {
+    let hash = Array(0..<20).map { UInt8($0 * 13) }
+    check(AWDLRequirement.sameCertificate(identifier: "lanscape-awdl-helper", leafSHA1: hash)
+          == "identifier \"lanscape-awdl-helper\" and certificate leaf = H\"000D1A2734414E5B6875828F9CA9B6C3D0DDEAF7\"",
+          "same-certificate requirement: \(AWDLRequirement.sameCertificate(identifier: "lanscape-awdl-helper", leafSHA1: hash) ?? "nil")")
+    check(AWDLRequirement.sameCertificate(identifier: "x", leafSHA1: Array(hash.prefix(19))) == nil, "short hash accepted")
+    check(AWDLRequirement.sameCertificate(identifier: "x\"", leafSHA1: hash) == nil, "quote in identifier accepted")
+}
+
+test("requirements: the app around the helper") {
+    check(AWDLRequirement.appBundle(forHelperAt: "/Applications/Lanscape Dev.app/Contents/MacOS/lanscape-awdl-helper")
+          == "/Applications/Lanscape Dev.app", "app bundle")
+    check(AWDLRequirement.appBundle(forHelperAt: "/Applications/X.app/Contents/MacOS/../MacOS/h") == "/Applications/X.app", "dot-dot")
+    check(AWDLRequirement.appBundle(forHelperAt: "/usr/local/bin/awdl-helper") == nil, "outside a bundle")
+    check(AWDLRequirement.appBundle(forHelperAt: "/Applications/X/Contents/MacOS/h") == nil, "folder not ending in .app")
+    check(AWDLRequirement.appBundle(forHelperAt: "/X.app/Contents/Resources/h") == nil, "not in MacOS")
+    check(AWDLRequirement.appBundle(forHelperAt: "h") == nil, "bare name")
+}
+
+test("requirements: the helper's decision about --requirement") {
+    let built = AWDLRequirement.client(team: "ABCDE12345", bundleID: "com.example.app")!
+    check(AWDLRequirement.decide(given: nil, team: "ABCDE12345", bundleID: "com.example.app", allowNoTeam: false) == .use(built),
+          "no --requirement: build it")
+    check(AWDLRequirement.decide(given: built, team: "ABCDE12345", bundleID: "com.example.app", allowNoTeam: false) == .use(built),
+          "matching --requirement refused")
+    let loose = "identifier \"com.example.app\""
+    check(AWDLRequirement.decide(given: loose, team: "ABCDE12345", bundleID: "com.example.app", allowNoTeam: false)
+          == .mismatch(given: loose, expected: built), "a looser --requirement accepted")
+    check(AWDLRequirement.decide(given: "anchor apple generic and certificate leaf[subject.OU] = \"ZZZZZ99999\" and identifier \"com.example.app\"",
+                                 team: "ABCDE12345", bundleID: "com.example.app", allowNoTeam: true) != .use(built),
+          "another team's --requirement accepted")
+    check(AWDLRequirement.decide(given: nil, team: nil, bundleID: "com.example.app", allowNoTeam: false) == .noTeam,
+          "no team accepted outside development")
+    check(AWDLRequirement.decide(given: loose, team: nil, bundleID: "com.example.app", allowNoTeam: true) == .use(loose),
+          "development build without a team")
+    check(AWDLRequirement.decide(given: nil, team: "ABCDE12345", bundleID: "bad id", allowNoTeam: false) == .invalid,
+          "bad bundle id")
+    check(AWDLRequirement.decide(given: nil, team: "not a team", bundleID: "com.example.app", allowNoTeam: true) == .invalid,
+          "bad team")
+}
+
+test("signature: checking real files (this test, signed ad hoc by the linker)") {
+    guard let me = Bundle.main.executableURL else { return check(false, "no executable URL") }
+    func error(_ s: AWDLHelperSignature) -> AWDLHelperError? {
+        do { try s.verify(); return nil } catch let e as AWDLHelperError { return e } catch { return .connection("\(error)") }
+    }
+    check(error(.sameCertificate(executable: me, identifier: "x", bundle: nil)) == .adHoc,
+          "an ad-hoc app passed without allowAdHoc")
+    check(error(.sameCertificate(executable: me, identifier: "x", bundle: nil, allowAdHoc: true)) == nil,
+          "a valid ad-hoc file failed with allowAdHoc: \(String(describing: error(.sameCertificate(executable: me, identifier: "x", bundle: nil, allowAdHoc: true))))")
+    if case .damaged? = error(AWDLHelperSignature(executable: me, requirement: "identifier \"definitely.not.this\"")) {} else {
+        check(false, "a file not meeting the requirement passed")
+    }
+    if case .damaged? = error(AWDLHelperSignature(executable: me, requirement: "certificate leaf = H\"0000000000000000000000000000000000000000\"")) {} else {
+        check(false, "an ad-hoc file passed a certificate requirement")
+    }
+    let missing = URL(fileURLWithPath: "/nonexistent/awdl-helper")
+    if case .damaged? = error(.sameCertificate(executable: missing, identifier: "x", bundle: nil, allowAdHoc: true)) {} else {
+        check(false, "a missing helper passed")
+    }
+    // A copy with one byte of its code changed: its pages no longer match the signature.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("awdlkit-selftest-\(getpid())")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let copy = dir.appendingPathComponent("helper")
+        var bytes = try Data(contentsOf: me)
+        check(error(.sameCertificate(executable: me, identifier: "x", bundle: nil, allowAdHoc: true)) == nil, "the original")
+        bytes[0x4100] ^= 0xFF  // inside __TEXT, past the header
+        try bytes.write(to: copy)
+        if case .damaged? = error(.sameCertificate(executable: copy, identifier: "x", bundle: nil, allowAdHoc: true)) {} else {
+            check(false, "a changed copy passed")
+        }
+    } catch {
+        check(false, "couldn't make the changed copy: \(error)")
+    }
+    check(AWDLHelperError.damaged("why").description.contains("why"), "damaged's reason missing")
+    check(AWDLHelperError.adHoc.description.contains("ad hoc"), "adHoc's text")
 }
 
 print("\(checks - failures)/\(checks) checks passed")

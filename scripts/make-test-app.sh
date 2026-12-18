@@ -9,9 +9,11 @@
 #   scripts/make-test-app.sh -                       # ad hoc: development on this Mac only (see below)
 #   BUNDLE_ID=com.example.awdlctl OUT=/some/dir scripts/make-test-app.sh "Developer ID Application"
 #
-# The helper only accepts the app that matches its requirement: this app's bundle id, signed by the
-# same team (read from the helper's signature). Ad hoc signatures have no team, so the requirement
-# is then the identifier alone, which anyone can copy: never ship that.
+# The helper only accepts the app it's in (this app's bundle id), signed by the helper's own team: it
+# builds that requirement itself, and refuses to run if the plist's --requirement (written here as a
+# cross-check) differs. Ad hoc signatures have no team, so the requirement is then the identifier
+# alone, which anyone can copy; such a helper runs only when built for development (done here for
+# "-"): never ship that.
 set -euo pipefail
 
 IDENTITY="${1:?usage: scripts/make-test-app.sh <signing identity, or - for ad hoc>}"
@@ -21,8 +23,11 @@ BUNDLE_ID="${BUNDLE_ID:-com.example.awdlctl}"
 LABEL="$BUNDLE_ID.awdl-helper"
 APP="$OUT/AWDLCtl.app"
 
-swift build -c release --package-path "$ROOT" >/dev/null
-BIN="$(swift build -c release --package-path "$ROOT" --show-bin-path)"
+# An ad-hoc helper has no team, so it runs only when built for development (AWDL_HELPER_DEVELOPMENT).
+FLAGS=()
+[ "$IDENTITY" = "-" ] && FLAGS=(-Xswiftc -DAWDL_HELPER_DEVELOPMENT)
+swift build -c release --package-path "$ROOT" ${FLAGS[@]+"${FLAGS[@]}"} >/dev/null
+BIN="$(swift build -c release --package-path "$ROOT" ${FLAGS[@]+"${FLAGS[@]}"} --show-bin-path)"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Library/LaunchDaemons"

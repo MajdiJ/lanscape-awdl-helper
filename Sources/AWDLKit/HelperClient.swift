@@ -14,6 +14,8 @@ public enum AWDLHelperError: Error, Equatable, CustomStringConvertible {
     case timedOut                 // the helper didn't answer (e.g. launchd couldn't start it)
     case connection(String)
     case helper(String)           // the helper ran but changing AWDL failed
+    case damaged(String)          // the helper or the app isn't signed as expected (AWDLHelperSignature): not registered
+    case adHoc                    // the app is signed ad hoc, so there's no certificate to check the helper against
 
     public var description: String {
         switch self {
@@ -22,6 +24,8 @@ public enum AWDLHelperError: Error, Equatable, CustomStringConvertible {
         case .timedOut: "The AWDL helper didn't answer."
         case .connection(let message): "Couldn't reach the AWDL helper: \(message)"
         case .helper(let message): "The AWDL helper couldn't change AWDL: \(message)"
+        case .damaged(let why): "The app or its AWDL helper isn't signed as expected, so the helper isn't registered: \(why)"
+        case .adHoc: "The app is signed ad hoc, so the AWDL helper isn't registered (there's no certificate to check it against)."
         }
     }
 }
@@ -34,6 +38,10 @@ public enum AWDLHelperError: Error, Equatable, CustomStringConvertible {
 ///       --service <label> --requirement '<this app's requirement>', MachServices {<label>: true},
 ///       AssociatedBundleIdentifiers [<this app's bundle id>])
 ///
+/// Pass a `signature` (`AWDLHelperSignature`): the helper runs as root, so before every registration the
+/// client checks who signed it and the app around it, and refuses (unregistering it if registered) when
+/// they've been changed.
+///
 /// Only a copy of the app in /Applications registers, queries or calls the helper (`AWDLInstallLocation`
 /// says why): anywhere else `installed` is false, `status` is `.notRegistered` without asking macOS, and
 /// the rest throw `.notInstalled` or do nothing.
@@ -44,16 +52,21 @@ public final class AWDLHelperClient: @unchecked Sendable {
     public let label: String
     /// This copy of the app may use the helper (see the type's notes).
     public let installed: Bool
+    /// What the helper and the app must be signed like before registering (nil: not checked).
+    public let signature: AWDLHelperSignature?
     private let service: SMAppService
     private let lock = NSLock()
     private var connection: NSXPCConnection?
 
     /// `label`: the daemon's launchd label and Mach service name (its plist is `<label>.plist`).
     /// `bundle`: the app (to check where it is). `anywhere`: skip that check (only for a test bed that
-    /// never has a second copy).
-    public init(label: String, bundle: URL = Bundle.main.bundleURL, anywhere: Bool = false) {
+    /// never has a second copy). `signature`: checked before every registration; leave it out only for a
+    /// client that never registers (e.g. one that only unregisters).
+    public init(label: String, bundle: URL = Bundle.main.bundleURL, anywhere: Bool = false,
+                signature: AWDLHelperSignature? = nil) {
         self.label = label
         self.installed = anywhere || AWDLInstallLocation.isInstalled(bundle)
+        self.signature = signature
         self.service = SMAppService.daemon(plistName: label + ".plist")
     }
 
@@ -74,9 +87,13 @@ public final class AWDLHelperClient: @unchecked Sendable {
     /// Registers the daemon. The first time, macOS wants the user to allow it in System Settings ›
     /// Login Items: the status is then `.requiresApproval` (and macOS throws "Operation not permitted",
     /// which isn't an error here). Returns the status after.
+    ///
+    /// With a `signature`, checks it first: when the files don't pass, throws `.damaged` (or `.adHoc`) and
+    /// unregisters the helper if it's registered (without waiting: see `dropRegistration`).
     @discardableResult
     public func register() throws -> SMAppService.Status {
         guard installed else { throw AWDLHelperError.notInstalled }
+        try checkSignature()
         do {
             try service.register()
         } catch {
@@ -94,14 +111,41 @@ public final class AWDLHelperClient: @unchecked Sendable {
     /// Opens System Settings › General › Login Items & Extensions.
     public static func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
+    /// Checks `signature`, if there is one. On failure, drops a registration and throws.
+    private func checkSignature() throws {
+        guard let signature else { return }
+        do {
+            try signature.verify()
+        } catch {
+            dropRegistration()
+            throw error
+        }
+    }
+
+    /// Unregisters the helper if it's registered, without waiting (in a broken state unregistering may
+    /// never finish), and closes the connection.
+    private func dropRegistration() {
+        disconnect()
+        guard installed else { return }
+        let status = service.status
+        guard status == .enabled || status == .requiresApproval else { return }
+        service.unregister { _ in }
+    }
+
     /// launchd keeps the code signature it saw at registration, and won't start a helper whose signature
     /// has changed since (an update signed differently, a new certificate): "spawn failed", EX_CONFIG.
     /// Call at launch with the id stored after the last registration; when the helper's signature is
     /// different (and it's registered), this unregisters and registers again. Store the id it returns.
-    public func reregisterIfChanged(helperExecutable: URL, registeredID: String?) async -> String? {
+    ///
+    /// With a `signature`, a registered helper is checked every time, changed or not (the stored id is only
+    /// the app's own record): when it doesn't pass, it's unregistered and this throws `.damaged` (or `.adHoc`).
+    public func reregisterIfChanged(helperExecutable: URL, registeredID: String?) async throws -> String? {
         let current = Self.signatureID(of: helperExecutable)
-        guard installed, let current, current != registeredID else { return current }
-        if service.status == .enabled || service.status == .requiresApproval {
+        guard installed else { return current }
+        let registered = service.status == .enabled || service.status == .requiresApproval
+        if registered { try checkSignature() }
+        guard let current, current != registeredID else { return current }
+        if registered {
             try? await unregister()
             _ = try? register()
         }

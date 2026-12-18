@@ -4,12 +4,17 @@
 // awdl-helper: the root half. A launchd daemon (registered by the app with SMAppService) that turns
 // awdl0 down or up for one app only, and nothing else.
 //
-//   awdl-helper --service <mach service name> --requirement '<code signing requirement>'
+//   awdl-helper --service <mach service name> [--requirement '<code signing requirement>']
 //
-// Both come from the daemon's plist, which sits inside the app bundle and is sealed by the app's
-// signature. The requirement names the app's team and bundle id, e.g.
+// Only one app may connect: the one the helper sits in (<app>.app/Contents/MacOS/<helper>), signed by
+// the helper's own team. The helper builds that requirement itself, from its own signature's team and
+// the app's bundle id, e.g.
 //   anchor apple generic and certificate leaf[subject.OU] = "TEAMID" and identifier "com.example.app"
-// so only that app, signed by that team, can connect. Without a requirement the helper refuses to run.
+// It doesn't take it from the daemon's plist: the plist is sealed by the app's signature, which makes a
+// change detectable, not impossible. A `--requirement` in the plist is only a cross-check: when it isn't
+// the one the helper built, the helper refuses to run. So does a helper signed without a team (ad hoc),
+// unless it's built for development (`DEBUG`, or `-D AWDL_HELPER_DEVELOPMENT`), when the identifier alone
+// is used (anyone can copy that: never ship it).
 //
 // Safety switch: a connection that turned AWDL off and goes away (the app quit, crashed, or closed it)
 // gets AWDL turned back on, unless another live connection still wants it off.
@@ -19,6 +24,7 @@
 import AWDLHelperProtocol  // a separate module in the package; the same file when compiled into an app's module
 #endif
 import Foundation
+import Security
 import os
 
 let log = Logger(subsystem: "awdl-helper", category: "helper")
@@ -38,14 +44,60 @@ guard let service = argument("--service") ?? ProcessInfo.processInfo.environment
     log.error("no --service given; exiting")
     exit(78)  // EX_CONFIG
 }
-guard let requirement = argument("--requirement"), !requirement.isEmpty else {
-    log.error("no --requirement given; refusing to run without one")
+
+// MARK: - Who may connect
+
+#if DEBUG || AWDL_HELPER_DEVELOPMENT
+let developmentBuild = true
+#else
+let developmentBuild = false
+#endif
+
+/// This helper's own signature: its team (nil when signed ad hoc) and its file. nil when it can't be
+/// read, or the running code doesn't match the file on disk.
+func ownSignature() -> (team: String?, path: String)? {
+    var me: SecCode?
+    guard SecCodeCopySelf([], &me) == errSecSuccess, let me else { return nil }
+    let validity = SecCodeCheckValidity(me, [], nil)
+    guard validity == errSecSuccess || validity == errSecCSUnsigned else { return nil }
+    var file: SecStaticCode?
+    guard SecCodeCopyStaticCode(me, [], &file) == errSecSuccess, let file else { return nil }
+    var url: CFURL?
+    guard SecCodeCopyPath(file, [], &url) == errSecSuccess, let path = (url as URL?)?.path else { return nil }
+    if validity == errSecCSUnsigned { return (nil, path) }
+    var info: CFDictionary?
+    guard SecCodeCopySigningInformation(file, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+          let dict = info as? [String: Any] else { return nil }
+    return (dict[kSecCodeInfoTeamIdentifier as String] as? String, path)
+}
+
+guard let signature = ownSignature() else {
+    log.error("couldn't read this helper's own signature; refusing to run")
     exit(78)
 }
-if !requirement.contains("certificate leaf[subject.OU]") {
-    // An identifier alone can be copied by anyone who signs their own code (ad hoc). Fine for a
-    // development build on one Mac, never for a release.
-    log.warning("the requirement names no team: any code signed with that identifier could connect")
+guard let app = AWDLRequirement.appBundle(forHelperAt: signature.path),
+      let info = NSDictionary(contentsOfFile: app + "/Contents/Info.plist"),
+      let bundleID = info["CFBundleIdentifier"] as? String else {
+    log.error("not inside an app bundle (\(signature.path, privacy: .public)), so no app to accept; refusing to run")
+    exit(78)
+}
+let requirement: String
+switch AWDLRequirement.decide(given: argument("--requirement"), team: signature.team, bundleID: bundleID,
+                              allowNoTeam: developmentBuild) {
+case .use(let built):
+    requirement = built
+    if signature.team == nil {
+        log.warning("signed without a team (development build): any code signed as \(bundleID, privacy: .public) could connect")
+    }
+case .mismatch(let given, let expected):
+    log.error("--requirement isn't the one this helper expects (\(given, privacy: .public), not \(expected, privacy: .public)); refusing to run")
+    exit(78)
+case .noTeam:
+    log.error("signed without a team, and not built for development; refusing to run")
+    exit(78)
+case .invalid:
+    log.error("the app's bundle id or the team isn't plain (\(bundleID, privacy: .public)); refusing to run")
+    exit(78)
 }
 
 // MARK: - awdl0
@@ -150,5 +202,5 @@ let delegate = Listener()
 listener.delegate = delegate
 listener.resume()
 queue.async { delegate.scheduleIdleExit() }
-log.info("started as uid \(getuid()) for \(service, privacy: .public), version \(AWDLHelperInfo.version, privacy: .public)")
+log.info("started as uid \(getuid()) for \(service, privacy: .public), version \(AWDLHelperInfo.version, privacy: .public), accepting \(requirement, privacy: .public)")
 dispatchMain()

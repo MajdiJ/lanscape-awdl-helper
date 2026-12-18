@@ -14,6 +14,7 @@ public enum AWDLMode: String, Sendable, CaseIterable, Codable {
     case alwaysOff
 }
 
+/// What `AWDLPolicy` asks the app to do: turn awdl0 down or up (through `AWDLHelperClient.setAWDL(up:)`).
 public enum AWDLAction: Equatable, Sendable {
     case down, up
 }

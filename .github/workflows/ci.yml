@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Majdi Jaigirdar
+# SPDX-License-Identifier: MIT
+
+# Builds the package and runs the checks (awdlkit-selftest) on macOS. No secrets and no signing:
+# nothing here registers or runs the helper.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Swift version
+        run: swift --version
+      - name: Build
+        run: swift build
+      - name: Checks
+        run: swift run awdlkit-selftest
+      - name: Release build
+        run: swift build -c release
