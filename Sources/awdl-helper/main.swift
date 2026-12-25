@@ -141,8 +141,11 @@ case .invalid:
 // MARK: - awdl0
 
 /// How long `ifconfig` may take before the helper gives up on it, so one stuck run can't hold up every
-/// later call, the safety switch and the idle exit (they all wait on `queue`).
-let ifconfigLimit: TimeInterval = 5
+/// later call, the safety switch and the idle exit (they all wait on `queue`). With the kill below, under
+/// the 2 s `AWDLHelperClient` gives each call, so the helper answers before the app stops waiting.
+/// (A normal run takes milliseconds.)
+let ifconfigLimit: TimeInterval = 1.5
+let ifconfigKillAfter: TimeInterval = 0.3
 
 /// Runs `/sbin/ifconfig awdl0 up|down`. Fixed path and arguments: nothing from the caller goes in.
 func ifconfig(up: Bool) -> String? {
@@ -156,8 +159,8 @@ func ifconfig(up: Bool) -> String? {
     do { try p.run() } catch { return "couldn't run ifconfig: \(error.localizedDescription)" }
     if done.wait(timeout: .now() + ifconfigLimit) == .timedOut {
         p.terminate()
-        if done.wait(timeout: .now() + 1) == .timedOut { kill(p.processIdentifier, SIGKILL) }
-        return "ifconfig didn't finish within \(Int(ifconfigLimit)) s"
+        if done.wait(timeout: .now() + ifconfigKillAfter) == .timedOut { kill(p.processIdentifier, SIGKILL) }
+        return "ifconfig didn't finish within \(ifconfigLimit) s"
     }
     return p.terminationStatus == 0 ? nil : "ifconfig exited with \(p.terminationStatus)"
 }
