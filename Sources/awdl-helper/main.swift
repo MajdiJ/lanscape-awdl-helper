@@ -141,28 +141,16 @@ case .invalid:
 // MARK: - awdl0
 
 /// How long `ifconfig` may take before the helper gives up on it, so one stuck run can't hold up every
-/// later call, the safety switch and the idle exit (they all wait on `queue`). With the kill below, under
+/// later call, the safety switch and the idle exit (they all wait on `queue`). With the kills below, under
 /// the 2 s `AWDLHelperClient` gives each call, so the helper answers before the app stops waiting.
 /// (A normal run takes milliseconds.)
 let ifconfigLimit: TimeInterval = 1.5
-let ifconfigKillAfter: TimeInterval = 0.3
+/// How long it gets to exit after SIGTERM, then after SIGKILL.
+let ifconfigKillAfter: TimeInterval = 0.15
 
 /// Runs `/sbin/ifconfig awdl0 up|down`. Fixed path and arguments: nothing from the caller goes in.
-func ifconfig(up: Bool) -> String? {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
-    p.arguments = [interfaceName, up ? "up" : "down"]
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    let done = DispatchSemaphore(value: 0)
-    p.terminationHandler = { _ in done.signal() }
-    do { try p.run() } catch { return "couldn't run ifconfig: \(error.localizedDescription)" }
-    if done.wait(timeout: .now() + ifconfigLimit) == .timedOut {
-        p.terminate()
-        if done.wait(timeout: .now() + ifconfigKillAfter) == .timedOut { kill(p.processIdentifier, SIGKILL) }
-        return "ifconfig didn't finish within \(ifconfigLimit) s"
-    }
-    return p.terminationStatus == 0 ? nil : "ifconfig exited with \(p.terminationStatus)"
+func ifconfig(up: Bool) -> AWDLCommandResult {
+    AWDLCommand.run(["/sbin/ifconfig", interfaceName, up ? "up" : "down"], limit: ifconfigLimit, killAfter: ifconfigKillAfter)
 }
 
 func awdlIsUp() -> Bool {
@@ -206,7 +194,7 @@ final class Session: NSObject, AWDLHelperProtocol {
     func setAWDL(up: Bool, reply: @escaping (String?) -> Void) {
         queue.async {
             self.arrived()
-            let problem = ifconfig(up: up)
+            let problem = ifconfig(up: up).problem
             if problem == nil { self.wantsOff = !up }
             log.info("pid \(self.pid): AWDL \(up ? "up" : "down", privacy: .public) \(problem ?? "ok", privacy: .public)")
             reply(problem)
@@ -247,7 +235,7 @@ final class Listener: NSObject, NSXPCListenerDelegate {
         guard let session = sessions.removeValue(forKey: key) else { return }
         log.info("pid \(session.pid) went away")
         if session.wantsOff && !sessions.values.contains(where: \.wantsOff) && !awdlIsUp() {
-            let problem = ifconfig(up: true)
+            let problem = ifconfig(up: true).problem
             log.info("safety switch: AWDL back up \(problem ?? "ok", privacy: .public)")
         }
         if sessions.isEmpty { scheduleIdleExit() }
@@ -257,7 +245,7 @@ final class Listener: NSObject, NSXPCListenerDelegate {
     /// connection still wants AWDL off, it goes back on first, as when that connection closes.
     func quit() {
         if sessions.values.contains(where: \.wantsOff) && !awdlIsUp() {
-            let problem = ifconfig(up: true)
+            let problem = ifconfig(up: true).problem
             log.info("told to quit: AWDL back up \(problem ?? "ok", privacy: .public)")
         } else {
             log.info("told to quit")

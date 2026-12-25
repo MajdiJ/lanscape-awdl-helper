@@ -703,5 +703,24 @@ test("signature: checking real files (this test, signed ad hoc by the linker)") 
     check(AWDLHelperError.adHoc.description.contains("ad hoc"), "adHoc's text")
 }
 
+// MARK: - The helper's command runner (its ifconfig, run here with harmless programs)
+
+test("command: exit status, a missing program, and a run past its limit is killed and reaped") {
+    check(AWDLCommand.run(["/usr/bin/true"], limit: 5, killAfter: 0.5) == .ok, "true")
+    check(AWDLCommand.run(["/usr/bin/false"], limit: 5, killAfter: 0.5) == .failed("false exited with 1"), "false")
+    if case .failed(let why) = AWDLCommand.run(["/nonexistent/ifconfig"], limit: 5, killAfter: 0.5) {
+        check(why.hasPrefix("couldn't run ifconfig"), "missing program: \(why)")
+    } else { check(false, "a missing program ran") }
+    let start = Date()
+    check(AWDLCommand.run(["/bin/sleep", "10"], limit: 0.2, killAfter: 0.5) == .failed("sleep didn't finish within 0.2 s"),
+          "a run past its limit, stopped by SIGTERM")
+    // Ignores SIGTERM, so it takes the SIGKILL; reaped either way, so it's .failed, not .unsure.
+    check(AWDLCommand.run(["/bin/sh", "-c", "trap '' TERM; while :; do :; done"], limit: 0.2, killAfter: 0.3)
+          == .failed("sh didn't finish within 0.2 s"), "a run that ignores SIGTERM")
+    check(Date().timeIntervalSince(start) < 2, "the kills took too long")
+    var status: Int32 = 0
+    check(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "a child left unreaped")
+}
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)
