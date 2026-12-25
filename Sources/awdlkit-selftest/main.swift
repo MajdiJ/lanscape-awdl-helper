@@ -731,8 +731,10 @@ final class FakeAWDL {
     var results: [AWDLCommandResult] = []
     var changes = false
     var runs: [Bool] = []
-    lazy var state = AWDLHelperState(run: { [unowned self] up in
+    var limits: [TimeInterval] = []
+    lazy var state = AWDLHelperState(run: { [unowned self] up, limit in
         self.runs.append(up)
+        self.limits.append(limit)
         let r = self.results.isEmpty ? .ok : self.results.removeFirst()
         if r == .ok || self.changes { self.up = up }
         return r
@@ -809,11 +811,12 @@ test("helper state: a failed safety switch is tried again, a few times, then giv
     w.state.start(a)
     _ = w.state.set(a, up: false)
     w.results = [.failed("busy"), .failed("busy"), .failed("busy"), .failed("busy")]
-    check(w.state.close(a) == .failed("busy", retry: true), "first failure not retried")
+    let g = w.state.generation + 1
+    check(w.state.close(a) == .failed("busy", retry: g), "first failure not retried")
     check(!w.state.idle, "idle with a safety switch owed")
-    check(w.state.retryRestore() == .failed("busy", retry: true), "second failure not retried")
-    check(w.state.retryRestore() == .failed("busy", retry: false), "not given up after \(AWDLHelperState.restoreTries) tries")
-    check(w.state.retryRestore() == .notNeeded && w.state.idle, "tried past the limit")
+    check(w.state.retryRestore(generation: g) == .failed("busy", retry: g), "second failure not retried")
+    check(w.state.retryRestore(generation: g) == .failed("busy", retry: nil), "not given up after \(AWDLHelperState.restoreTries) tries")
+    check(w.state.retryRestore(generation: g) == .notNeeded && w.state.idle, "tried past the limit")
     check(w.runs == [false, true, true, true], "runs: \(w.runs)")
     // A retry that succeeds.
     let b = AWDLHelperState.Connection(pid: 2)
@@ -822,7 +825,7 @@ test("helper state: a failed safety switch is tried again, a few times, then giv
     _ = w.state.set(b, up: false)
     w.results = [.failed("busy")]
     _ = w.state.close(b)
-    check(w.state.retryRestore() == .done && w.up && w.state.idle, "a retry that works")
+    check(w.state.retryRestore(generation: w.state.generation) == .done && w.up && w.state.idle, "a retry that works")
 }
 
 test("helper state: an owed retry is dropped when AWDL is up again or another connection wants it off") {
@@ -835,7 +838,8 @@ test("helper state: an owed retry is dropped when AWDL is up again or another co
     w.state.start(b)
     _ = w.state.set(b, up: false)
     let runs = w.runs.count
-    check(w.state.retryRestore() == .notNeeded && w.runs.count == runs && !w.up, "retried while another connection wants it off")
+    check(w.state.retryRestore(generation: w.state.generation) == .notNeeded && w.runs.count == runs && !w.up,
+          "retried while another connection wants it off")
     check(w.state.close(b) == .done && w.up, "the new connection's safety switch")
     // macOS (or someone) turned it up meanwhile.
     let c = AWDLHelperState.Connection(pid: 3)
@@ -844,7 +848,7 @@ test("helper state: an owed retry is dropped when AWDL is up again or another co
     w.results = [.failed("busy")]
     _ = w.state.close(c)
     w.up = true
-    check(w.state.retryRestore() == .notNeeded && w.state.idle, "retried with AWDL already up")
+    check(w.state.retryRestore(generation: w.state.generation) == .notNeeded && w.state.idle, "retried with AWDL already up")
 }
 
 test("helper state: quit restores an owed switch once, and closes everything") {
@@ -854,12 +858,154 @@ test("helper state: quit restores an owed switch once, and closes everything") {
     _ = w.state.set(a, up: false)
     w.results = [.failed("busy"), .failed("still busy")]
     _ = w.state.close(a)
-    check(w.state.quit() == .failed("still busy", retry: false), "quit didn't try an owed switch")
+    check(w.state.quit() == .failed("still busy", retry: nil), "quit didn't try an owed switch")
     let b = AWDLHelperState.Connection(pid: 2)
     let w2 = FakeAWDL()
     w2.state.start(b)
     check(w2.state.quit() == .notNeeded && w2.runs.isEmpty, "quit ran ifconfig with nothing owed")
     check(b.closed && w2.state.set(b, up: false) != nil && w2.runs.isEmpty, "a call after quit ran")
+}
+
+test("helper state: a down that lands late (after its run came back unsure) is still undone") {
+    // The connection goes away while the down is still running and AWDL still reads up.
+    let w = FakeAWDL()
+    let a = AWDLHelperState.Connection(pid: 1)
+    w.state.start(a)
+    w.results = [.unsure("stuck")]
+    _ = w.state.set(a, up: false)
+    check(w.up && w.state.stuckDowns == 1, "setup")
+    check(w.state.close(a) == .waiting && !w.state.idle, "the switch was dropped while a down is still running")
+    w.up = false  // the stuck down lands
+    check(w.state.commandEnded(up: false) == .done && w.up && w.state.idle, "a late down wasn't undone")
+    // Nobody wants it off any more (the connection turned it up meanwhile): undone too.
+    let b = AWDLHelperState.Connection(pid: 2)
+    w.state.start(b)
+    w.results = [.unsure("stuck")]
+    _ = w.state.set(b, up: false)
+    check(w.state.set(b, up: true) == nil && !b.wantsOff, "up")
+    w.up = false
+    check(w.state.commandEnded(up: false) == .done && w.up, "a late down after an up wasn't undone")
+    // Still wanted off: left off.
+    let c = AWDLHelperState.Connection(pid: 3)
+    w.state.start(c)
+    w.results = [.unsure("stuck")]
+    _ = w.state.set(c, up: false)
+    w.up = false
+    check(w.state.commandEnded(up: false) == .notNeeded && !w.up, "a late down undone while its connection wants it off")
+    // Quit with a down still running (that the wait let land): AWDL back on.
+    let d = AWDLHelperState.Connection(pid: 4)
+    let w2 = FakeAWDL()
+    w2.state.start(d)
+    w2.results = [.unsure("stuck")]
+    _ = w2.state.set(d, up: true)
+    w2.results = [.unsure("stuck")]
+    _ = w2.state.set(d, up: false)
+    _ = w2.state.set(d, up: true)  // can't run: 2 are stuck
+    check(w2.runs == [true, false], "ran with \(AWDLHelperState.maxStuck) stuck: \(w2.runs)")
+    w2.up = false
+    check(w2.state.quit() == .done && w2.up, "quit left a late down in place")
+}
+
+test("helper state: at most \(AWDLHelperState.maxStuck) stuck runs; past that nothing starts and the switch waits") {
+    let w = FakeAWDL()
+    let a = AWDLHelperState.Connection(pid: 1)
+    w.state.start(a)
+    w.results = [.unsure("stuck"), .unsure("stuck")]
+    _ = w.state.set(a, up: false)
+    _ = w.state.set(a, up: false)
+    w.up = false
+    check(w.state.set(a, up: true)?.hasPrefix("ifconfig is stuck") == true && w.runs.count == 2, "a third run started")
+    check(w.state.close(a) == .waiting && w.runs.count == 2, "the switch ran with too many stuck")
+    check(w.state.commandEnded(up: false) == .done && w.up, "not tried once a stuck run ended")
+    check(w.state.commandEnded(up: false) == .notNeeded && w.state.idle, "the second end")
+}
+
+test("helper state: disconnects that wanted nothing don't use up a retry, and an old retry can't take a newer one's") {
+    let w = FakeAWDL()
+    let a = AWDLHelperState.Connection(pid: 1)
+    let readers = [AWDLHelperState.Connection(pid: 2), AWDLHelperState.Connection(pid: 3)]
+    w.state.start(a)
+    readers.forEach { w.state.start($0) }
+    _ = w.state.set(a, up: false)
+    w.results = [.failed("busy"), .failed("busy")]
+    guard case .failed(_, let g1?) = w.state.close(a) else { return check(false, "no retry") }
+    let runs = w.runs.count
+    for r in readers { check(w.state.close(r) == .notNeeded, "an unrelated disconnect touched the switch") }
+    check(w.runs.count == runs && w.state.restoreTriesLeft == AWDLHelperState.restoreTries - 1,
+          "unrelated disconnects used up tries: \(w.state.restoreTriesLeft) left")
+    // A newer switch owed: the old retry does nothing, the new one gets every try.
+    let b = AWDLHelperState.Connection(pid: 4)
+    w.state.start(b)
+    w.results = [.ok, .failed("busy")]
+    _ = w.state.set(b, up: false)
+    guard case .failed(_, let g2?) = w.state.close(b), g2 != g1 else { return check(false, "no new generation") }
+    let before = w.runs.count
+    check(w.state.retryRestore(generation: g1) == .notNeeded && w.runs.count == before, "a stale retry ran")
+    check(w.state.restoreTriesLeft == AWDLHelperState.restoreTries - 1, "a stale retry used a try")
+    check(w.state.retryRestore(generation: g2) == .done && w.up, "the current retry")
+}
+
+test("helper state: the time limit leaves room for time spent waiting in line") {
+    check(AWDLHelperState.limit(waited: 0) == AWDLHelperState.ifconfigLimit, "no wait")
+    check(AWDLHelperState.ifconfigLimit + 2 * AWDLHelperState.killAfter <= AWDLHelperState.callBudget, "budget")
+    check(AWDLHelperState.callBudget < 2, "not under the client's 2 s")
+    check(AWDLHelperState.limit(waited: 1).map { 1 + $0 + 2 * AWDLHelperState.killAfter <= AWDLHelperState.callBudget + 1e-9 } == true,
+          "a call that waited 1 s can overrun: \(String(describing: AWDLHelperState.limit(waited: 1)))")
+    check(AWDLHelperState.limit(waited: 1.5) == nil, "a call that waited 1.5 s still runs")
+    let w = FakeAWDL()
+    let a = AWDLHelperState.Connection(pid: 1)
+    w.state.start(a)
+    check(w.state.set(a, up: false, waited: 1.7) != nil && w.runs.isEmpty && !a.wantsOff, "ran with no time left")
+}
+
+test("command: two calls in line, the first stuck, both answered within the budget (real runs of sleep)") {
+    let s = AWDLHelperState(run: { _, limit in
+        AWDLCommand.run(["/bin/sleep", "10"], limit: limit, killAfter: AWDLHelperState.killAfter)
+    }, isUp: { true })
+    let line = DispatchQueue(label: "selftest-line")
+    let a = AWDLHelperState.Connection(pid: 1), b = AWDLHelperState.Connection(pid: 2)
+    line.sync { s.start(a); s.start(b) }
+    let done = DispatchGroup()
+    var took: [TimeInterval] = []
+    let lock = NSLock()
+    for c in [a, b] {
+        let arrival = DispatchTime.now()
+        done.enter()
+        line.async {
+            let waited = Double(DispatchTime.now().uptimeNanoseconds - arrival.uptimeNanoseconds) / 1e9
+            _ = s.set(c, up: false, waited: waited)
+            let t = Double(DispatchTime.now().uptimeNanoseconds - arrival.uptimeNanoseconds) / 1e9
+            lock.lock(); took.append(t); lock.unlock()
+            done.leave()
+        }
+    }
+    done.wait()
+    check(took.count == 2 && took.allSatisfy { $0 < AWDLHelperState.callBudget + 0.1 }, "answers took \(took) s")
+}
+
+test("command: the child gets SIGTERM at its default even when the helper ignores it") {
+    signal(SIGTERM, SIG_IGN)
+    defer { signal(SIGTERM, SIG_DFL) }
+    let start = DispatchTime.now()
+    let r = AWDLCommand.run(["/bin/sleep", "10"], limit: 0.2, killAfter: 1)
+    let took = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+    check(r == .failed("sleep didn't finish within 0.2 s"), "result \(r)")
+    check(took < 0.8, "it took the SIGKILL (\(took) s): SIGTERM was inherited as ignored")
+}
+
+test("command: a child still there after SIGKILL is reaped later, and its end reported") {
+    let ended = DispatchSemaphore(value: 0)
+    // killAfter 0: no time to die before the last look, so it's very likely left as a straggler.
+    let r = AWDLCommand.run(["/bin/sh", "-c", "trap '' TERM; while :; do :; done"], limit: 0.1, killAfter: 0) { ended.signal() }
+    if case .unsure = r {
+        check(AWDLCommand.outstanding == 1, "not counted as outstanding")
+        check(ended.wait(timeout: .now() + 3) == .success, "its end wasn't reported")
+        check(AWDLCommand.outstanding == 0 && AWDLCommand.waitOutstanding(within: 0), "still outstanding")
+    } else {
+        check(r == .failed("sh didn't finish within 0.1 s"), "result \(r)")
+    }
+    var status: Int32 = 0
+    check(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "a child left unreaped")
 }
 
 print("\(checks - failures)/\(checks) checks passed")
