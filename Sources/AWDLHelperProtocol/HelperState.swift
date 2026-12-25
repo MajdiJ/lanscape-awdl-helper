@@ -151,10 +151,31 @@ private final class Stragglers {
     }
 }
 
+/// Calls that have arrived and haven't been answered, counted from the XPC queues (thread-safe). The
+/// safety switch only runs when none is waiting, so a call never waits behind more than one of its runs.
+public final class AWDLCallsWaiting {
+    private let lock = NSLock()
+    private var count = 0
+
+    public init() {}
+
+    public func arrive() { lock.lock(); count += 1; lock.unlock() }
+    public func answered() { lock.lock(); count -= 1; lock.unlock() }
+    public var any: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return count > 0
+    }
+}
+
 /// The helper's bookkeeping, apart from XPC and the system calls (passed in, so it can be checked without
 /// root: `awdlkit-selftest`): which connections want AWDL off, runs of ifconfig that haven't ended, and
-/// the safety switch that turns AWDL back on when the last connection wanting it off goes away or the
-/// helper is told to quit. Not thread-safe: the helper uses it on one queue only.
+/// the safety switch that turns AWDL back on. Not thread-safe: the helper uses it on one queue only.
+///
+/// The safety switch is owed when a connection that wanted AWDL off goes away, when a connection asks
+/// for "up", and when the helper is told to quit. It's carried out by `tick()`, which the helper calls
+/// at once and then every second while it's owed. Each tick looks at awdl0 itself (not at how runs of
+/// ifconfig ended): down → `ifconfig up`; up → done, unless a down is still running and may land yet.
 public final class AWDLHelperState {
     /// One XPC connection.
     public final class Connection {
@@ -167,28 +188,32 @@ public final class AWDLHelperState {
         public init(pid: Int32) { self.pid = pid }
     }
 
-    /// What a safety switch did.
+    /// What one tick of the safety switch did.
     public enum Restore: Equatable {
-        /// Nothing was owed, AWDL is already up, or another connection still wants it off.
+        /// Nothing owed (any more): AWDL is up with no down still running, or a live connection wants it off.
         case notNeeded
+        /// It ran `ifconfig up`, which worked (still owed while a down is running).
         case done
-        /// Owed, but a run of ifconfig that hasn't ended may still change awdl0: it's tried when that run
-        /// ends (`commandEnded`).
+        /// Owed, but nothing to do yet: AWDL is up while a down is still running, or too many are stuck.
         case waiting
-        /// It failed. `retry`: the generation to pass to `retryRestore` after a short wait, or nil when
-        /// the helper gives up.
-        case failed(String, retry: Int?)
+        /// `ifconfig up` failed; `gaveUp` after `restoreTries` failures.
+        case failed(String, gaveUp: Bool)
     }
 
-    /// How many times a safety switch is tried in all before the helper gives up on it.
+    /// How many failed runs of `ifconfig up` the safety switch allows before it gives up.
     public static let restoreTries = 3
-    /// At most this many runs of ifconfig that haven't ended: past it, the helper starts no more.
+    /// At most this many runs of ifconfig that haven't ended for a call to start another; the safety
+    /// switch may start one more.
     public static let maxStuck = 2
-    /// How long ifconfig may run before it's stopped, then the gap between its SIGTERM and SIGKILL.
+    /// How long a call's ifconfig may run before it's stopped, then the gap between SIGTERM and SIGKILL.
     public static let ifconfigLimit: TimeInterval = 1.5
     public static let killAfter: TimeInterval = 0.15
+    /// The safety switch's own limit: short, since a call may arrive and wait behind it.
+    public static let restoreLimit: TimeInterval = 0.5
     /// From the moment a call arrives, how long the helper may take to answer it: under the 2 s
-    /// `AWDLHelperClient` waits, even when the call waited in line behind another.
+    /// `AWDLHelperClient` waits. A call waits behind earlier calls (each done within their own budget,
+    /// so before this one's) and at most one safety-switch run (the switch doesn't start while a call
+    /// waits): `limit(waited:)` takes that off its own run.
     public static let callBudget: TimeInterval = 1.8
 
     /// The time limit for the ifconfig of a call that has already waited `waited` s for the queue, so its
@@ -204,14 +229,10 @@ public final class AWDLHelperState {
     private var live: [ObjectIdentifier: Connection] = [:]
     /// Runs of ifconfig that came back `.unsure` and haven't ended.
     public private(set) var stuckDowns = 0, stuckUps = 0
-    /// A safety switch is owed (to connections that have gone).
-    private var owed = false
-    /// It's owed, but waits for a stuck run to end.
-    private var waiting = false
-    /// Tries left for the safety switch that's owed.
+    /// The safety switch is owed: AWDL should go (or stay) up.
+    public private(set) var owed = false
+    /// Failed runs the switch that's owed may still have.
     public private(set) var restoreTriesLeft = 0
-    /// Goes up with every new safety switch owed, so a retry left from an earlier one does nothing.
-    public private(set) var generation = 0
 
     public init(run: @escaping (_ up: Bool, _ limit: TimeInterval) -> AWDLCommandResult, isUp: @escaping () -> Bool) {
         self.run = run
@@ -220,7 +241,7 @@ public final class AWDLHelperState {
 
     public var stuck: Int { stuckDowns + stuckUps }
 
-    /// No connection is counted, no safety switch is owed and no run is outstanding: the helper may exit.
+    /// No connection is counted, nothing is owed and no run is outstanding: the helper may exit.
     public var idle: Bool { live.isEmpty && !owed && stuck == 0 }
 
     /// Whether `c` counts: it has made a call and hasn't gone away.
@@ -235,92 +256,76 @@ public final class AWDLHelperState {
     }
 
     /// A call to turn AWDL up or down that waited `waited` s for its turn: nil when it worked, or the
-    /// problem. Nothing runs once `c` is closed, while too many runs are stuck, or when the call has waited
-    /// too long to be answered in time.
+    /// problem. Nothing runs once `c` is closed. A down that can't run (too many stuck, no time left) is
+    /// turned away; an up never is dropped: it's owed the safety switch, which `tick()` sees to.
     public func set(_ c: Connection, up: Bool, waited: TimeInterval = 0) -> String? {
         guard !c.closed else { return "the connection is closed" }
+        if up {
+            c.wantsOff = false
+            owe()
+        }
         guard stuck < Self.maxStuck else { return "ifconfig is stuck: \(stuck) earlier runs haven't ended" }
         guard let limit = Self.limit(waited: waited) else { return "the helper was busy; try again" }
         // Owed the safety switch before ifconfig starts: a down that times out may still turn AWDL off.
         if !up { c.wantsOff = true }
         let result = run(up, limit)
         switch result {
-        case .ok: c.wantsOff = !up
-        case .failed: if isUp() { c.wantsOff = false }  // over, and AWDL is up: nothing to put back
-        case .unsure: if up { stuckUps += 1 } else { stuckDowns += 1 }  // owed whatever it was owed
+        case .ok: if up && stuckDowns == 0 { owed = false }
+        case .failed: if !up && isUp() { c.wantsOff = false }  // over, and AWDL is up: nothing to put back
+        case .unsure: if up { stuckUps += 1 } else { stuckDowns += 1 }
         }
         return result.problem
     }
 
-    /// A run that came back `.unsure` has ended. A down that nobody live wants any more is undone; a
-    /// safety switch that was waiting for it is tried now.
-    public func commandEnded(up: Bool) -> Restore {
+    /// A run that came back `.unsure` has ended. (What it did to awdl0 is seen by the next `tick()`.)
+    public func commandEnded(up: Bool) {
         if up { stuckUps = max(0, stuckUps - 1) } else { stuckDowns = max(0, stuckDowns - 1) }
-        if !up && !live.values.contains(where: \.wantsOff) { return owe() }
-        return owed && waiting ? restore() : .notNeeded
     }
 
-    /// `c` went away: it no longer counts, and later calls from it are turned away. If it wanted AWDL off
-    /// and no other connection does, AWDL goes back on. A connection that didn't want it off leaves a
-    /// safety switch that's already owed (and its retry) alone.
-    public func close(_ c: Connection) -> Restore {
+    /// `c` went away: it no longer counts, and later calls from it are turned away. If it wanted AWDL off,
+    /// the safety switch is owed. A connection that didn't want it off changes nothing.
+    public func close(_ c: Connection) {
         c.closed = true
-        guard live.removeValue(forKey: ObjectIdentifier(c)) != nil, c.wantsOff else { return .notNeeded }
-        return owe()
+        guard live.removeValue(forKey: ObjectIdentifier(c)) != nil, c.wantsOff else { return }
+        owe()
     }
 
-    /// Tries the safety switch of `generation` again (after `.failed(_, retry: generation)`). Nothing
-    /// when a newer one is owed since, or none.
-    public func retryRestore(generation g: Int) -> Restore {
-        guard g == generation, owed, !waiting else { return .notNeeded }
-        return restore()
-    }
-
-    /// The helper is told to quit: AWDL goes back on if a connection still wants it off, a safety switch
-    /// is owed, or a down was still running. One try, since launchd doesn't wait long (the helper first
-    /// gives stuck runs a moment to end: `AWDLCommand.waitOutstanding`).
-    public func quit() -> Restore {
-        let needed = owed || stuckDowns > 0 || live.values.contains(where: \.wantsOff)
-        owed = false
-        waiting = false
-        restoreTriesLeft = 0
-        generation += 1
+    /// The helper is told to quit: every connection is closed, and the safety switch is owed if any of
+    /// them wanted AWDL off or a down is still running. The helper then ticks until nothing is owed, no
+    /// run is left, or launchd's patience is near its end.
+    public func quit() {
+        if live.values.contains(where: \.wantsOff) || stuckDowns > 0 { owe() }
         for c in live.values { c.closed = true }
         live.removeAll()
-        guard needed, !isUp() else { return .notNeeded }
-        let result = run(true, Self.ifconfigLimit)
-        return result == .ok ? .done : .failed(result.problem ?? "", retry: nil)
     }
 
-    private func owe() -> Restore {
-        owed = true
-        generation += 1
-        restoreTriesLeft = Self.restoreTries
-        return restore()
-    }
-
-    private func restore() -> Restore {
-        waiting = false
-        guard owed, restoreTriesLeft > 0, !live.values.contains(where: \.wantsOff) else {
-            owed = false  // given up, or a live connection is owed it now
+    /// One step of the safety switch (on `queue`, with no call waiting).
+    public func tick() -> Restore {
+        guard owed else { return .notNeeded }
+        if live.values.contains(where: \.wantsOff) {
+            owed = false  // a live connection wants it off: it's owed the switch now, when it goes
             return .notNeeded
-        }
-        if stuck >= Self.maxStuck || (stuckDowns > 0 && isUp()) {
-            waiting = true  // a down still running may turn AWDL off yet: decide once it's over
-            return .waiting
         }
         if isUp() {
+            if stuckDowns > 0 { return .waiting }  // may land yet
             owed = false
             return .notNeeded
         }
-        restoreTriesLeft -= 1
-        let result = run(true, Self.ifconfigLimit)
-        if case .unsure = result { stuckUps += 1 }
+        guard stuck <= Self.maxStuck else { return .waiting }
+        let result = run(true, Self.restoreLimit)
         if result == .ok {
-            owed = false
+            if stuckDowns == 0 { owed = false }
             return .done
         }
-        if restoreTriesLeft == 0 { owed = false }
-        return .failed(result.problem ?? "", retry: owed ? generation : nil)
+        if case .unsure = result { stuckUps += 1 }
+        restoreTriesLeft -= 1
+        if restoreTriesLeft <= 0 { owed = false }
+        return .failed(result.problem ?? "", gaveUp: !owed)
+    }
+
+    /// A new safety switch gets every try; one already owed keeps what it has left.
+    private func owe() {
+        if !owed { restoreTriesLeft = Self.restoreTries }
+        owed = true
     }
 }

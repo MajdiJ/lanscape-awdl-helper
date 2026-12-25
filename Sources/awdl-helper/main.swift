@@ -22,8 +22,9 @@
 // Safety switch: a connection that turned AWDL off and goes away (the app quit, crashed, or closed it)
 // gets AWDL turned back on, unless another live connection still wants it off. So does launchd telling
 // the helper to quit (SIGTERM: unregistered, switched off in Login Items) while a connection wants it off.
-// A "down" that times out may still have turned AWDL off, so it's owed the switch all the same; a switch
-// that fails is tried again a few times. Calls still on their way from a closed connection run nothing.
+// A "down" that times out may still have turned AWDL off, so it's owed the switch all the same, and an
+// "up" is never dropped: while the switch is owed, the helper looks at awdl0 every second and turns it up
+// (a few failures, then it gives up). Calls still on their way from a closed connection run nothing.
 // A connection counts once its first call arrives (the requirement is checked on its messages), so
 // connections that never get through don't keep the helper running.
 // With nobody connected for a while, it exits; launchd starts it again on the next connection.
@@ -172,20 +173,26 @@ func awdlIsUp() -> Bool {
 
 /// Who wants AWDL off, and the safety switch (`AWDLHelperState`). On `queue`.
 let state = AWDLHelperState(run: ifconfig, isUp: awdlIsUp)
-/// How long the helper waits before trying a safety switch that failed again.
-let restoreRetryDelay: TimeInterval = 2
-/// How long a quit waits for runs of ifconfig still going (launchd waits longer before its SIGKILL).
-let quitWait: TimeInterval = 1
+/// Calls not answered yet: the safety switch waits for them (`AWDLCallsWaiting`).
+let calls = AWDLCallsWaiting()
+/// How often the safety switch looks at awdl0 again while it's owed.
+let tickEvery: TimeInterval = 1
+/// How long a quit keeps the safety switch going while a down is still running (launchd's default
+/// ExitTimeOut is 20 s before its SIGKILL).
+let quitWait: TimeInterval = 10
 
 final class Session: NSObject, AWDLHelperProtocol {
     let connection: AWDLHelperState.Connection
     var pid: pid_t { connection.pid }
     /// Called on `queue` with the first call: only calls that passed the requirement get here.
     private var firstCall: ((Session) -> Void)?
+    /// Called on `queue` after each call.
+    private let afterCall: () -> Void
 
-    init(pid: pid_t, firstCall: @escaping (Session) -> Void) {
+    init(pid: pid_t, firstCall: @escaping (Session) -> Void, afterCall: @escaping () -> Void) {
         connection = AWDLHelperState.Connection(pid: pid)
         self.firstCall = firstCall
+        self.afterCall = afterCall
     }
 
     /// On `queue`.
@@ -195,10 +202,20 @@ final class Session: NSObject, AWDLHelperProtocol {
         f(self)
     }
 
-    func setAWDL(up: Bool, reply: @escaping (String?) -> Void) {
-        let arrival = DispatchTime.now()
+    /// Counts the call as waiting until it's answered, so the safety switch doesn't start ahead of it.
+    private func answer(_ body: @escaping () -> Void) {
+        calls.arrive()
         queue.async {
             self.arrived()
+            body()
+            calls.answered()
+            self.afterCall()
+        }
+    }
+
+    func setAWDL(up: Bool, reply: @escaping (String?) -> Void) {
+        let arrival = DispatchTime.now()
+        answer {
             let waited = Double(DispatchTime.now().uptimeNanoseconds - arrival.uptimeNanoseconds) / 1e9
             // Nothing runs once the connection has closed, and the time limit leaves room for the time
             // this call waited behind others.
@@ -208,19 +225,21 @@ final class Session: NSObject, AWDLHelperProtocol {
         }
     }
 
-    func awdlState(reply: @escaping (Bool) -> Void) { queue.async { self.arrived(); reply(awdlIsUp()) } }
-    func version(reply: @escaping (String) -> Void) { queue.async { self.arrived(); reply(AWDLHelperInfo.version) } }
+    func awdlState(reply: @escaping (Bool) -> Void) { answer { reply(awdlIsUp()) } }
+    func version(reply: @escaping (String) -> Void) { answer { reply(AWDLHelperInfo.version) } }
 }
 
 final class Listener: NSObject, NSXPCListenerDelegate {
     private var idleTimer: DispatchWorkItem?
-    /// The one retry of a failed safety switch that's waiting, if any.
-    private var retry: DispatchWorkItem?
+    /// Ticks the safety switch while it's owed.
+    private var ticker: DispatchSourceTimer?
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         // The requirement set on the listener is checked on each message, not here: the session counts
         // (keeps the helper running, can be owed the safety switch) only once its first call arrives.
-        let session = Session(pid: connection.processIdentifier) { [weak self] in self?.started($0) }
+        let session = Session(pid: connection.processIdentifier,
+                              firstCall: { [weak self] in self?.started($0) },
+                              afterCall: { [weak self] in self?.tickIfOwed() })
         connection.exportedInterface = AWDLHelperInfo.interface()
         connection.exportedObject = session
         let c = session.connection  // held here, so the end is seen even after the session itself is released
@@ -240,53 +259,60 @@ final class Listener: NSObject, NSXPCListenerDelegate {
 
     /// On `queue`: the connection is gone, so a call still on its way doesn't count it or run anything.
     private func ended(_ c: AWDLHelperState.Connection) {
-        guard state.counts(c) else { _ = state.close(c); return }
+        guard state.counts(c) else { state.close(c); return }
         log.info("pid \(c.pid) went away")
-        report(state.close(c))
-        if state.idle { scheduleIdleExit() }
+        state.close(c)
+        tickIfOwed()
     }
 
     /// On `queue`: a run of ifconfig that was stuck has ended.
     func commandEnded(up: Bool) {
         log.info("a stuck ifconfig \(up ? "up" : "down", privacy: .public) has ended")
-        report(state.commandEnded(up: up))
-        if state.idle { scheduleIdleExit() }
+        state.commandEnded(up: up)
+        tickIfOwed()
     }
 
-    /// On `queue`: logs a safety switch, and tries a failed one again a little later (one retry at a
-    /// time: a newer switch replaces it).
-    private func report(_ restore: AWDLHelperState.Restore) {
+    /// On `queue`: one tick of the safety switch now (unless a call is waiting: the ticker comes back),
+    /// and the ticker running for as long as it's owed. Schedules the idle exit when nothing's left.
+    private func tickIfOwed() {
+        if state.owed && !calls.any { note(state.tick(), "safety switch") }
+        if state.owed && ticker == nil {
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + tickEvery, repeating: tickEvery)
+            t.setEventHandler { [weak self] in self?.tickIfOwed() }
+            ticker = t
+            t.resume()
+        } else if !state.owed, let t = ticker {
+            t.cancel()
+            ticker = nil
+        }
+        if state.idle && idleTimer == nil { scheduleIdleExit() }
+    }
+
+    private func note(_ restore: AWDLHelperState.Restore, _ what: String) {
         switch restore {
-        case .notNeeded: return
-        case .done: log.info("safety switch: AWDL back up ok")
-        case .waiting: log.info("safety switch: waiting for a stuck ifconfig to end")
-        case .failed(let problem, let generation):
-            log.error("safety switch: AWDL back up failed: \(problem, privacy: .public)\(generation != nil ? "; trying again" : "; giving up", privacy: .public)")
-            retry?.cancel()
-            retry = nil
-            guard let generation else { return }
-            let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.retry = nil
-                self.report(state.retryRestore(generation: generation))
-                if state.idle { self.scheduleIdleExit() }
-            }
-            retry = item
-            queue.asyncAfter(deadline: .now() + restoreRetryDelay, execute: item)
+        case .notNeeded, .waiting: return
+        case .done: log.info("\(what, privacy: .public): AWDL back up ok")
+        case .failed(let problem, let gaveUp):
+            log.error("\(what, privacy: .public): AWDL back up failed: \(problem, privacy: .public)\(gaveUp ? "; giving up" : "; trying again", privacy: .public)")
         }
     }
 
     /// On `queue`: launchd wants the helper gone (SIGTERM; it waits a while before SIGKILL). If a
-    /// connection still wants AWDL off, a safety switch is still owed, or a down was still running, it
-    /// goes back on first (after giving runs still going a moment to end, so their effect is seen).
+    /// connection still wants AWDL off, a safety switch is owed, or a down is still running, the switch
+    /// keeps going (calls wait meanwhile) until it's done and no run is left, for up to `quitWait`.
     func quit() {
-        if AWDLCommand.outstanding > 0 && !AWDLCommand.waitOutstanding(within: quitWait) {
-            log.error("told to quit with \(AWDLCommand.outstanding) ifconfig runs still going")
+        log.info("told to quit")
+        state.quit()
+        let deadline = DispatchTime.now() + quitWait
+        while state.owed {
+            let left = AWDLCommand.outstanding  // (state's own count isn't told while this blocks `queue`)
+            note(state.tick(), "told to quit")
+            if left == 0 || DispatchTime.now() >= deadline { break }
+            usleep(250_000)
         }
-        switch state.quit() {
-        case .notNeeded, .waiting: log.info("told to quit")
-        case .done: log.info("told to quit: AWDL back up ok")
-        case .failed(let problem, _): log.error("told to quit: AWDL back up failed: \(problem, privacy: .public)")
+        if AWDLCommand.outstanding > 0 {
+            log.error("quitting with \(AWDLCommand.outstanding) ifconfig runs still going: a down among them could still land")
         }
         exit(0)
     }
@@ -294,7 +320,8 @@ final class Listener: NSObject, NSXPCListenerDelegate {
     /// On `queue`.
     func scheduleIdleExit() {
         idleTimer?.cancel()
-        let item = DispatchWorkItem {
+        let item = DispatchWorkItem { [weak self] in
+            self?.idleTimer = nil
             guard state.idle else { return }
             log.info("idle; exiting")
             exit(0)
