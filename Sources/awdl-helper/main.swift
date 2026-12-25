@@ -22,6 +22,8 @@
 // Safety switch: a connection that turned AWDL off and goes away (the app quit, crashed, or closed it)
 // gets AWDL turned back on, unless another live connection still wants it off. So does launchd telling
 // the helper to quit (SIGTERM: unregistered, switched off in Login Items) while a connection wants it off.
+// A "down" that times out may still have turned AWDL off, so it's owed the switch all the same; a switch
+// that fails is tried again a few times. Calls still on their way from a closed connection run nothing.
 // A connection counts once its first call arrives (the requirement is checked on its messages), so
 // connections that never get through don't keep the helper running.
 // With nobody connected for a while, it exits; launchd starts it again on the next connection.
@@ -168,34 +170,33 @@ func awdlIsUp() -> Bool {
 
 /// Everything below runs on this queue: XPC calls arrive on queues of their own.
 let queue = DispatchQueue(label: "awdl-helper")
+/// Who wants AWDL off, and the safety switch (`AWDLHelperState`). On `queue`.
+let state = AWDLHelperState(run: ifconfig, isUp: awdlIsUp)
+/// How long the helper waits before trying a safety switch that failed again.
+let restoreRetryDelay: TimeInterval = 2
 
 final class Session: NSObject, AWDLHelperProtocol {
-    let pid: pid_t
-    /// This connection's last request was "down" and it worked.
-    var wantsOff = false
+    let connection: AWDLHelperState.Connection
+    var pid: pid_t { connection.pid }
     /// Called on `queue` with the first call: only calls that passed the requirement get here.
     private var firstCall: ((Session) -> Void)?
 
     init(pid: pid_t, firstCall: @escaping (Session) -> Void) {
-        self.pid = pid
+        connection = AWDLHelperState.Connection(pid: pid)
         self.firstCall = firstCall
     }
 
     /// On `queue`.
     private func arrived() {
-        guard let f = firstCall else { return }
+        guard let f = firstCall, !connection.closed else { return }
         firstCall = nil
         f(self)
     }
 
-    /// On `queue`: the connection is gone, so a call still on its way doesn't count it.
-    func closed() { firstCall = nil }
-
     func setAWDL(up: Bool, reply: @escaping (String?) -> Void) {
         queue.async {
             self.arrived()
-            let problem = ifconfig(up: up).problem
-            if problem == nil { self.wantsOff = !up }
+            let problem = state.set(self.connection, up: up)  // nothing runs once the connection has closed
             log.info("pid \(self.pid): AWDL \(up ? "up" : "down", privacy: .public) \(problem ?? "ok", privacy: .public)")
             reply(problem)
         }
@@ -206,49 +207,61 @@ final class Session: NSObject, AWDLHelperProtocol {
 }
 
 final class Listener: NSObject, NSXPCListenerDelegate {
-    private var sessions: [ObjectIdentifier: Session] = [:]
     private var idleTimer: DispatchWorkItem?
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         // The requirement set on the listener is checked on each message, not here: the session counts
         // (keeps the helper running, can be owed the safety switch) only once its first call arrives.
         let session = Session(pid: connection.processIdentifier) { [weak self] in self?.started($0) }
-        let key = ObjectIdentifier(session)
         connection.exportedInterface = AWDLHelperInfo.interface()
         connection.exportedObject = session
-        connection.invalidationHandler = { [weak self, weak session] in queue.async { session?.closed(); self?.ended(key) } }
-        connection.interruptionHandler = { [weak self, weak session] in queue.async { session?.closed(); self?.ended(key) } }
+        let c = session.connection  // held here, so the end is seen even after the session itself is released
+        connection.invalidationHandler = { [weak self] in queue.async { self?.ended(c) } }
+        connection.interruptionHandler = { [weak self] in queue.async { self?.ended(c) } }
         connection.resume()
         return true
     }
 
     /// On `queue`: a connection's first call.
     private func started(_ session: Session) {
-        sessions[ObjectIdentifier(session)] = session
+        guard state.start(session.connection) else { return }
         idleTimer?.cancel()
         idleTimer = nil
         log.info("accepted pid \(session.pid)")
     }
 
-    /// On `queue`.
-    private func ended(_ key: ObjectIdentifier) {
-        guard let session = sessions.removeValue(forKey: key) else { return }
-        log.info("pid \(session.pid) went away")
-        if session.wantsOff && !sessions.values.contains(where: \.wantsOff) && !awdlIsUp() {
-            let problem = ifconfig(up: true).problem
-            log.info("safety switch: AWDL back up \(problem ?? "ok", privacy: .public)")
+    /// On `queue`: the connection is gone, so a call still on its way doesn't count it or run anything.
+    private func ended(_ c: AWDLHelperState.Connection) {
+        guard state.counts(c) else { _ = state.close(c); return }
+        log.info("pid \(c.pid) went away")
+        report(state.close(c))
+        if state.idle { scheduleIdleExit() }
+    }
+
+    /// On `queue`: logs a safety switch, and tries a failed one again a little later.
+    private func report(_ restore: AWDLHelperState.Restore) {
+        switch restore {
+        case .notNeeded: return
+        case .done: log.info("safety switch: AWDL back up ok")
+        case .failed(let problem, let retry):
+            log.error("safety switch: AWDL back up failed: \(problem, privacy: .public)\(retry ? "; trying again" : "; giving up", privacy: .public)")
+            if retry {
+                queue.asyncAfter(deadline: .now() + restoreRetryDelay) { [weak self] in
+                    guard let self else { return }
+                    self.report(state.retryRestore())
+                    if state.idle { self.scheduleIdleExit() }
+                }
+            }
         }
-        if sessions.isEmpty { scheduleIdleExit() }
     }
 
     /// On `queue`: launchd wants the helper gone (SIGTERM; it waits a while before SIGKILL). If a
-    /// connection still wants AWDL off, it goes back on first, as when that connection closes.
+    /// connection still wants AWDL off, or a safety switch is still owed, it goes back on first.
     func quit() {
-        if sessions.values.contains(where: \.wantsOff) && !awdlIsUp() {
-            let problem = ifconfig(up: true).problem
-            log.info("told to quit: AWDL back up \(problem ?? "ok", privacy: .public)")
-        } else {
-            log.info("told to quit")
+        switch state.quit() {
+        case .notNeeded: log.info("told to quit")
+        case .done: log.info("told to quit: AWDL back up ok")
+        case .failed(let problem, _): log.error("told to quit: AWDL back up failed: \(problem, privacy: .public)")
         }
         exit(0)
     }
@@ -256,8 +269,8 @@ final class Listener: NSObject, NSXPCListenerDelegate {
     /// On `queue`.
     func scheduleIdleExit() {
         idleTimer?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self, self.sessions.isEmpty else { return }
+        let item = DispatchWorkItem {
+            guard state.idle else { return }
             log.info("idle; exiting")
             exit(0)
         }
