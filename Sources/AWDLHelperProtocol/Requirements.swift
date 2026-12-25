@@ -17,6 +17,13 @@ public enum AWDLRequirement {
         return "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(bundleID)\""
     }
 
+    /// Any code signed by this team (what the helper wants of the app bundle it sits in, before it reads
+    /// the app's identifier from its signature). nil for a team id that isn't plain.
+    public static func team(_ team: String) -> String? {
+        guard isTeam(team) else { return nil }
+        return "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
+    }
+
     /// What the app wants of a file it registers or runs: this signing identifier, signed with the
     /// certificate whose DER bytes have this SHA-1 (how requirements name one certificate). nil for an
     /// identifier that isn't plain, or a hash that isn't 20 bytes.

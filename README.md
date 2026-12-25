@@ -41,7 +41,7 @@ off needs root.
   - **`AWDLHelperClient`**: registers the helper with `SMAppService`, talks to it over XPC, and re-registers it
     when its code signature changes. Before every registration it checks who signed the helper and your app
     (`AWDLHelperSignature`).
-- **`awdl-helper`**, the root half: a launchd daemon of about 200 lines. It turns `awdl0` down or up
+- **`awdl-helper`**, the root half: a launchd daemon of about 290 lines. It turns `awdl0` down or up
   (`/sbin/ifconfig`, fixed arguments) and reports its state. Nothing else.
 - **`awdlctl`**, a command-line example and test bed: `status`, `monitor`, `register`, `down`, `up`,
   `run smart|always-off`.
@@ -180,8 +180,8 @@ wherever it is: keep only one copy of `AWDLCtl.app`.
 - **What turning AWDL off breaks, while it's off:** AirDrop (other people's devices can't see the Mac; your own
   devices' transfers wait and finish once AWDL is allowed), Universal Control, Sidecar, AirPlay to nearby devices
   and similar features. `smart` lets them run while they're in use; tell your users what `alwaysOff` costs.
-- **It always comes back:** when your app stops needing it, quits or crashes, and when the helper's connection
-  closes. If anything is ever left off, `sudo ifconfig awdl0 up` (or a restart) turns it back on.
+- **It always comes back:** when your app stops needing it, quits or crashes, when the helper's connection
+  closes, and when launchd stops the helper (unregistered, or switched off in Login Items) while AWDL is off. If anything is ever left off, `sudo ifconfig awdl0 up` (or a restart) turns it back on.
 - **Logs:** `log stream --predicate 'subsystem == "awdl-helper"'` shows every request, with the caller's pid.
 - **Removing it:** `unregister()` (awdlctl: `unregister`), or switch it off in Login Items. If `status` says
   `.enabled` but the helper never answers, see step 5 of Embedding it; `sfltool dumpbtm` shows macOS's records.

@@ -16,8 +16,14 @@
 // unless it's built for development (`DEBUG`, or `-D AWDL_HELPER_DEVELOPMENT`), when the identifier alone
 // is used (anyone can copy that: never ship it).
 //
+// Which app: its signing identifier, read from the app bundle's own signature (checked whole, as the
+// helper's team), never from its Info.plist, which anyone who can write to the bundle could change.
+//
 // Safety switch: a connection that turned AWDL off and goes away (the app quit, crashed, or closed it)
-// gets AWDL turned back on, unless another live connection still wants it off.
+// gets AWDL turned back on, unless another live connection still wants it off. So does launchd telling
+// the helper to quit (SIGTERM: unregistered, switched off in Login Items) while a connection wants it off.
+// A connection counts once its first call arrives (the requirement is checked on its messages), so
+// connections that never get through don't keep the helper running.
 // With nobody connected for a while, it exits; launchd starts it again on the next connection.
 
 #if canImport(AWDLHelperProtocol)
@@ -71,14 +77,46 @@ func ownSignature() -> (team: String?, path: String)? {
     return (dict[kSecCodeInfoTeamIdentifier as String] as? String, path)
 }
 
+/// The signing identifier of the app bundle at `app`, from its signature: the whole bundle, nested code
+/// included, checked strictly and required to be signed by `team`. With no team (a development build
+/// only) its Info.plist's bundle id, as long as that isn't a link. nil when it doesn't pass.
+func appIdentifier(app: String, team: String?) -> String? {
+    guard let team else {
+        let plist = app + "/Contents/Info.plist"
+        var st = stat()
+        guard lstat(plist, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              let info = NSDictionary(contentsOfFile: plist) else { return nil }
+        return info["CFBundleIdentifier"] as? String
+    }
+    guard let text = AWDLRequirement.team(team) else { return nil }
+    var requirement: SecRequirement?
+    guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess, let requirement else { return nil }
+    var code: SecStaticCode?
+    guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: app) as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+    let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+    var error: Unmanaged<CFError>?
+    let status = SecStaticCodeCheckValidityWithErrors(code, flags, requirement, &error)
+    guard status == errSecSuccess else {
+        let why = error.map { CFErrorCopyDescription($0.takeRetainedValue()) as String } ?? "status \(status)"
+        log.error("the app around the helper isn't signed as expected: \(why, privacy: .public)")
+        return nil
+    }
+    var info: CFDictionary?
+    guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+          let dict = info as? [String: Any] else { return nil }
+    return dict[kSecCodeInfoIdentifier as String] as? String
+}
+
 guard let signature = ownSignature() else {
     log.error("couldn't read this helper's own signature; refusing to run")
     exit(78)
 }
-guard let app = AWDLRequirement.appBundle(forHelperAt: signature.path),
-      let info = NSDictionary(contentsOfFile: app + "/Contents/Info.plist"),
-      let bundleID = info["CFBundleIdentifier"] as? String else {
+guard let app = AWDLRequirement.appBundle(forHelperAt: signature.path) else {
     log.error("not inside an app bundle (\(signature.path, privacy: .public)), so no app to accept; refusing to run")
+    exit(78)
+}
+guard let bundleID = appIdentifier(app: app, team: signature.team) else {
+    log.error("couldn't read the identifier of the app around the helper (\(app, privacy: .public)); refusing to run")
     exit(78)
 }
 let requirement: String
@@ -96,11 +134,15 @@ case .noTeam:
     log.error("signed without a team, and not built for development; refusing to run")
     exit(78)
 case .invalid:
-    log.error("the app's bundle id or the team isn't plain (\(bundleID, privacy: .public)); refusing to run")
+    log.error("the app's bundle id or the team isn't plain (\(bundleID, privacy: .private)); refusing to run")
     exit(78)
 }
 
 // MARK: - awdl0
+
+/// How long `ifconfig` may take before the helper gives up on it, so one stuck run can't hold up every
+/// later call, the safety switch and the idle exit (they all wait on `queue`).
+let ifconfigLimit: TimeInterval = 5
 
 /// Runs `/sbin/ifconfig awdl0 up|down`. Fixed path and arguments: nothing from the caller goes in.
 func ifconfig(up: Bool) -> String? {
@@ -109,8 +151,14 @@ func ifconfig(up: Bool) -> String? {
     p.arguments = [interfaceName, up ? "up" : "down"]
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
+    let done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in done.signal() }
     do { try p.run() } catch { return "couldn't run ifconfig: \(error.localizedDescription)" }
-    p.waitUntilExit()
+    if done.wait(timeout: .now() + ifconfigLimit) == .timedOut {
+        p.terminate()
+        if done.wait(timeout: .now() + 1) == .timedOut { kill(p.processIdentifier, SIGKILL) }
+        return "ifconfig didn't finish within \(Int(ifconfigLimit)) s"
+    }
     return p.terminationStatus == 0 ? nil : "ifconfig exited with \(p.terminationStatus)"
 }
 
@@ -134,11 +182,27 @@ final class Session: NSObject, AWDLHelperProtocol {
     let pid: pid_t
     /// This connection's last request was "down" and it worked.
     var wantsOff = false
+    /// Called on `queue` with the first call: only calls that passed the requirement get here.
+    private var firstCall: ((Session) -> Void)?
 
-    init(pid: pid_t) { self.pid = pid }
+    init(pid: pid_t, firstCall: @escaping (Session) -> Void) {
+        self.pid = pid
+        self.firstCall = firstCall
+    }
+
+    /// On `queue`.
+    private func arrived() {
+        guard let f = firstCall else { return }
+        firstCall = nil
+        f(self)
+    }
+
+    /// On `queue`: the connection is gone, so a call still on its way doesn't count it.
+    func closed() { firstCall = nil }
 
     func setAWDL(up: Bool, reply: @escaping (String?) -> Void) {
         queue.async {
+            self.arrived()
             let problem = ifconfig(up: up)
             if problem == nil { self.wantsOff = !up }
             log.info("pid \(self.pid): AWDL \(up ? "up" : "down", privacy: .public) \(problem ?? "ok", privacy: .public)")
@@ -146,8 +210,8 @@ final class Session: NSObject, AWDLHelperProtocol {
         }
     }
 
-    func awdlState(reply: @escaping (Bool) -> Void) { queue.async { reply(awdlIsUp()) } }
-    func version(reply: @escaping (String) -> Void) { reply(AWDLHelperInfo.version) }
+    func awdlState(reply: @escaping (Bool) -> Void) { queue.async { self.arrived(); reply(awdlIsUp()) } }
+    func version(reply: @escaping (String) -> Void) { queue.async { self.arrived(); reply(AWDLHelperInfo.version) } }
 }
 
 final class Listener: NSObject, NSXPCListenerDelegate {
@@ -155,21 +219,24 @@ final class Listener: NSObject, NSXPCListenerDelegate {
     private var idleTimer: DispatchWorkItem?
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        // The requirement was set on the listener, so a connection that got this far passed it.
-        let session = Session(pid: connection.processIdentifier)
+        // The requirement set on the listener is checked on each message, not here: the session counts
+        // (keeps the helper running, can be owed the safety switch) only once its first call arrives.
+        let session = Session(pid: connection.processIdentifier) { [weak self] in self?.started($0) }
         let key = ObjectIdentifier(session)
         connection.exportedInterface = AWDLHelperInfo.interface()
         connection.exportedObject = session
-        connection.invalidationHandler = { [weak self] in queue.async { self?.ended(key) } }
-        connection.interruptionHandler = { [weak self] in queue.async { self?.ended(key) } }
-        queue.sync {
-            sessions[key] = session
-            idleTimer?.cancel()
-            idleTimer = nil
-        }
-        log.info("accepted pid \(session.pid)")
+        connection.invalidationHandler = { [weak self, weak session] in queue.async { session?.closed(); self?.ended(key) } }
+        connection.interruptionHandler = { [weak self, weak session] in queue.async { session?.closed(); self?.ended(key) } }
         connection.resume()
         return true
+    }
+
+    /// On `queue`: a connection's first call.
+    private func started(_ session: Session) {
+        sessions[ObjectIdentifier(session)] = session
+        idleTimer?.cancel()
+        idleTimer = nil
+        log.info("accepted pid \(session.pid)")
     }
 
     /// On `queue`.
@@ -181,6 +248,18 @@ final class Listener: NSObject, NSXPCListenerDelegate {
             log.info("safety switch: AWDL back up \(problem ?? "ok", privacy: .public)")
         }
         if sessions.isEmpty { scheduleIdleExit() }
+    }
+
+    /// On `queue`: launchd wants the helper gone (SIGTERM; it waits a while before SIGKILL). If a
+    /// connection still wants AWDL off, it goes back on first, as when that connection closes.
+    func quit() {
+        if sessions.values.contains(where: \.wantsOff) && !awdlIsUp() {
+            let problem = ifconfig(up: true)
+            log.info("told to quit: AWDL back up \(problem ?? "ok", privacy: .public)")
+        } else {
+            log.info("told to quit")
+        }
+        exit(0)
     }
 
     /// On `queue`.
@@ -200,6 +279,10 @@ let listener = NSXPCListener(machServiceName: service)
 listener.setConnectionCodeSigningRequirement(requirement)
 let delegate = Listener()
 listener.delegate = delegate
+signal(SIGTERM, SIG_IGN)
+let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
+terminate.setEventHandler { delegate.quit() }
+terminate.resume()
 listener.resume()
 queue.async { delegate.scheduleIdleExit() }
 log.info("started as uid \(getuid()) for \(service, privacy: .public), version \(AWDLHelperInfo.version, privacy: .public), accepting \(requirement, privacy: .public)")

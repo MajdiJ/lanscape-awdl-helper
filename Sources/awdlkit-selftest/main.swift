@@ -613,6 +613,16 @@ test("requirements: the client requirement the helper builds") {
     check(AWDLRequirement.client(team: "ABCDE12345", bundleID: "a b") == nil, "space in bundle id accepted")
 }
 
+test("requirements: the team the app around the helper must be signed by") {
+    check(AWDLRequirement.team("ABCDE12345") == "anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\"",
+          "team requirement")
+    check(AWDLRequirement.client(team: "ABCDE12345", bundleID: "com.example.app")?
+            .hasPrefix(AWDLRequirement.team("ABCDE12345")! + " and ") == true, "not the client requirement's team part")
+    check(AWDLRequirement.team("abcde12345") == nil, "lower-case team accepted")
+    check(AWDLRequirement.team("ABCDE12345\" or anchor apple") == nil, "quote in team accepted")
+    check(AWDLRequirement.team("") == nil, "empty team accepted")
+}
+
 test("requirements: same certificate, for the helper file") {
     let hash = Array(0..<20).map { UInt8($0 * 13) }
     check(AWDLRequirement.sameCertificate(identifier: "lanscape-awdl-helper", leafSHA1: hash)
