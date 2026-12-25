@@ -24,8 +24,8 @@ public enum AWDLCommandResult: Equatable {
 /// Runs a program and waits for it, for the helper's `ifconfig` (kept here, with the path passed in, so
 /// it can be checked without root: `awdlkit-selftest`).
 public enum AWDLCommand {
-    /// Runs `words` (an absolute path, then its arguments) with no input or output, and every signal at
-    /// its default (the helper itself ignores SIGTERM). Past `limit` it gets SIGTERM, then SIGKILL,
+    /// Runs `words` (an absolute path, then its arguments) with no input or output, no other file the
+    /// helper has open, and every signal at its default (the helper itself ignores SIGTERM). Past `limit` it gets SIGTERM, then SIGKILL,
     /// `killAfter` apart. This reaps its own child (no `Process`), so until it has, the pid is still that
     /// child's: a signal never reaches a process the system reused it for. A child still there after the
     /// SIGKILL is `.unsure`: it's reaped later, without a thread waiting on it, and `lateExit` is called
@@ -49,7 +49,7 @@ public enum AWDLCommand {
         sigemptyset(&none)
         posix_spawnattr_setsigdefault(&attributes, &all)
         posix_spawnattr_setsigmask(&attributes, &none)
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT))
         var pid: pid_t = 0
         let spawned = posix_spawn(&pid, argv[0], &actions, &attributes, argv, environ)
         guard spawned == 0 else { return .failed("couldn't run \(name): \(String(cString: strerror(spawned)))") }
@@ -208,7 +208,8 @@ public final class AWDLHelperState {
     /// How long a call's ifconfig may run before it's stopped, then the gap between SIGTERM and SIGKILL.
     public static let ifconfigLimit: TimeInterval = 1.5
     public static let killAfter: TimeInterval = 0.15
-    /// The safety switch's own limit: short, since a call may arrive and wait behind it.
+    /// The safety switch's own limit: short, since a call may arrive and wait behind it. (Its last try
+    /// gets `ifconfigLimit`: a call behind that one is answered "busy", up to 1.8 s after arriving.)
     public static let restoreLimit: TimeInterval = 0.5
     /// From the moment a call arrives, how long the helper may take to answer it: under the 2 s
     /// `AWDLHelperClient` waits. A call waits behind earlier calls (each done within their own budget,
@@ -291,16 +292,33 @@ public final class AWDLHelperState {
     }
 
     /// The helper is told to quit: every connection is closed, and the safety switch is owed if any of
-    /// them wanted AWDL off or a down is still running. The helper then ticks until nothing is owed, no
-    /// run is left, or launchd's patience is near its end.
-    public func quit() {
+    /// them wanted AWDL off or a down is still running. Then the switch keeps going, `pause()` between
+    /// ticks, until nothing is owed (done, or its tries used up) or `steps` pauses have passed. No call is
+    /// answered any more, so each run may take the full `ifconfigLimit`. `outstanding()` is how many runs
+    /// are really still going (`AWDLCommand.outstanding`): the helper's queue is blocked meanwhile, so
+    /// `commandEnded` isn't called and the counts here would go stale. Returns each tick, for the log.
+    public func quit(steps: Int, outstanding: () -> Int, pause: () -> Void) -> [Restore] {
         if live.values.contains(where: \.wantsOff) || stuckDowns > 0 { owe() }
         for c in live.values { c.closed = true }
         live.removeAll()
+        var ticks: [Restore] = []
+        var step = 0
+        while owed {
+            let left = outstanding()
+            stuckDowns = min(stuckDowns, left)
+            stuckUps = min(stuckUps, left - stuckDowns)
+            ticks.append(tick(limit: Self.ifconfigLimit))
+            guard owed, step < steps else { break }
+            step += 1
+            pause()
+        }
+        return ticks
     }
 
-    /// One step of the safety switch (on `queue`, with no call waiting).
-    public func tick() -> Restore {
+    /// One step of the safety switch (on `queue`, with no call waiting). Its run is limited to
+    /// `restoreLimit`, except the last try, which gets the full `ifconfigLimit` so a slow Mac isn't left
+    /// with AWDL off (a call arriving meanwhile is answered "busy", still within the 2 s).
+    public func tick(limit: TimeInterval? = nil) -> Restore {
         guard owed else { return .notNeeded }
         if live.values.contains(where: \.wantsOff) {
             owed = false  // a live connection wants it off: it's owed the switch now, when it goes
@@ -312,7 +330,7 @@ public final class AWDLHelperState {
             return .notNeeded
         }
         guard stuck <= Self.maxStuck else { return .waiting }
-        let result = run(true, Self.restoreLimit)
+        let result = run(true, limit ?? (restoreTriesLeft <= 1 ? Self.ifconfigLimit : Self.restoreLimit))
         if result == .ok {
             if stuckDowns == 0 { owed = false }
             return .done

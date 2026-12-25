@@ -731,8 +731,10 @@ final class FakeAWDL {
     var results: [AWDLCommandResult] = []
     var changes = false
     var runs: [Bool] = []
-    lazy var state = AWDLHelperState(run: { [unowned self] up, _ in
+    var limits: [TimeInterval] = []
+    lazy var state = AWDLHelperState(run: { [unowned self] up, limit in
         self.runs.append(up)
+        self.limits.append(limit)
         let r = self.results.isEmpty ? .ok : self.results.removeFirst()
         if r == .ok || self.changes { self.up = up }
         return r
@@ -873,11 +875,11 @@ test("helper state: quit with a down still running keeps the switch going until 
     w.results = [.unsure("stuck")]
     _ = w.state.set(a, up: false)
     _ = w.state.set(a, up: true)  // it worked, but the down may still land
-    w.state.quit()
-    check(a.closed && w.state.owed, "quit owes nothing with a down still running")
-    check(w.state.tick() == .waiting, "not waiting")
-    w.up = false
-    check(w.state.tick() == .done && w.up, "a down landing during quit wasn't undone")
+    var pauses = 0
+    let ticks = w.state.quit(steps: 3, outstanding: { 1 }, pause: { pauses += 1; if pauses == 1 { w.up = false } })
+    check(a.closed, "quit left the connection open")
+    check(ticks.first == .waiting && ticks.contains(.done) && w.up, "a down landing during quit wasn't undone: \(ticks)")
+    check(pauses == 3, "didn't keep watching while the down still runs: \(pauses) pauses")
     // The switch gave up while a down was still running: quit tries again.
     let w3 = FakeAWDL()
     let d = w3.connect(1)
@@ -887,13 +889,56 @@ test("helper state: quit with a down still running keeps the switch going until 
     w3.up = false
     for _ in 0..<AWDLHelperState.restoreTries { _ = w3.state.tick() }
     check(!w3.state.owed, "setup: not given up")
-    w3.state.quit()
-    check(w3.state.owed && w3.state.tick() == .done && w3.up, "quit didn't try again with a down still running")
+    check(w3.state.quit(steps: 0, outstanding: { 1 }, pause: {}) == [.done] && w3.up, "quit didn't try again with a down still running")
     let w2 = FakeAWDL()
     let b = w2.connect(1)
-    w2.state.quit()
-    check(!w2.state.owed && w2.state.tick() == .notNeeded && w2.runs.isEmpty, "quit with nothing owed ran ifconfig")
+    check(w2.state.quit(steps: 10, outstanding: { 0 }, pause: {}).isEmpty && !w2.state.owed && w2.runs.isEmpty,
+          "quit with nothing owed ran ifconfig")
     check(w2.state.set(b, up: false) != nil && w2.runs.isEmpty, "a call after quit ran")
+}
+
+test("helper state: on quit a cleanly failed up gets every try, at the full limit") {
+    let w = FakeAWDL()
+    let a = w.connect(1)
+    _ = w.state.set(a, up: false)
+    w.results = [.failed("exited with 1"), .failed("didn't finish")]
+    var pauses = 0
+    let ticks = w.state.quit(steps: 40, outstanding: { 0 }, pause: { pauses += 1 })
+    check(ticks == [.failed("exited with 1", gaveUp: false), .failed("didn't finish", gaveUp: false), .done] && w.up,
+          "quit stopped after a failed up: \(ticks)")
+    check(w.limits.suffix(3).allSatisfy { $0 == AWDLHelperState.ifconfigLimit }, "quit runs not at the full limit: \(w.limits)")
+    let w2 = FakeAWDL()  // every try fails: given up, without waiting out the steps
+    let b = w2.connect(1)
+    _ = w2.state.set(b, up: false)
+    w2.results = Array(repeating: .failed("busy"), count: AWDLHelperState.restoreTries)
+    pauses = 0
+    let all = w2.state.quit(steps: 40, outstanding: { 0 }, pause: { pauses += 1 })
+    check(all.count == AWDLHelperState.restoreTries && all.last == .failed("busy", gaveUp: true) && pauses == AWDLHelperState.restoreTries - 1,
+          "tries on quit: \(all), \(pauses) pauses")
+}
+
+test("helper state: on quit, stuck counts follow the runs really left") {
+    let w = FakeAWDL()
+    let a = w.connect(1)
+    w.results = [.unsure("stuck"), .unsure("stuck")]
+    _ = w.state.set(a, up: false)
+    _ = w.state.set(a, up: false)
+    w.up = false
+    w.results = [.unsure("stuck")]  // the quit's own first up gets stuck too: 3 in all
+    var looks = 0
+    let ticks = w.state.quit(steps: 5, outstanding: { looks += 1; return looks == 1 ? 2 : 0 }, pause: {})
+    check(ticks.contains(.done) && w.up, "stale stuck counts kept the switch from running: \(ticks)")
+}
+
+test("helper state: a normal switch's last try gets the full limit") {
+    let w = FakeAWDL()
+    let a = w.connect(1)
+    _ = w.state.set(a, up: false)
+    w.results = Array(repeating: .failed("slow"), count: AWDLHelperState.restoreTries)
+    w.state.close(a)
+    for _ in 0..<AWDLHelperState.restoreTries { _ = w.state.tick() }
+    check(Array(w.limits.suffix(3)) == [AWDLHelperState.restoreLimit, AWDLHelperState.restoreLimit, AWDLHelperState.ifconfigLimit],
+          "limits: \(w.limits)")
 }
 
 test("helper state: the time limit leaves room for time spent waiting in line") {

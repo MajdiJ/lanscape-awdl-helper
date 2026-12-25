@@ -18,7 +18,7 @@ import Foundation
 }
 
 public enum AWDLHelperInfo {
-    public static let version = "1.0.0"
+    public static let version = "1.0.1"
 
     /// The XPC interface for the protocol, set up the same way on both ends.
     public static func interface() -> NSXPCInterface {

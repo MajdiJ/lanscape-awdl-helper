@@ -303,14 +303,10 @@ final class Listener: NSObject, NSXPCListenerDelegate {
     /// keeps going (calls wait meanwhile) until it's done and no run is left, for up to `quitWait`.
     func quit() {
         log.info("told to quit")
-        state.quit()
-        let deadline = DispatchTime.now() + quitWait
-        while state.owed {
-            let left = AWDLCommand.outstanding  // (state's own count isn't told while this blocks `queue`)
-            note(state.tick(), "told to quit")
-            if left == 0 || DispatchTime.now() >= deadline { break }
-            usleep(250_000)
-        }
+        let step: TimeInterval = 0.25
+        let ticks = state.quit(steps: Int(quitWait / step), outstanding: { AWDLCommand.outstanding },
+                               pause: { usleep(useconds_t(step * 1e6)) })
+        ticks.forEach { note($0, "told to quit") }
         if AWDLCommand.outstanding > 0 {
             log.error("quitting with \(AWDLCommand.outstanding) ifconfig runs still going: a down among them could still land")
         }
