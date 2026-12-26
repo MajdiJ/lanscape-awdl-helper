@@ -4,8 +4,13 @@
 
 ## Reporting
 
-Email **contact@majdij.com** with "lanscape-awdl-helper security" in the subject. Say what you found, how to
-reproduce it, and which version or commit. Please don't open a public issue for it.
+Either:
+
+- use GitHub's private reporting: [Report a vulnerability](https://github.com/MajdiJ/lanscape-awdl-helper/security/advisories/new)
+  (needs a GitHub account), or
+- email **contact@majdij.com** with "lanscape-awdl-helper security" in the subject.
+
+Say what you found, how to reproduce it, and which version or commit. Please don't open a public issue for it.
 
 You'll get a reply within a week. Once it's fixed, the release notes say what it was, and credit you if you'd
 like.
