@@ -41,8 +41,9 @@ off needs root.
   - **`AWDLHelperClient`**: registers the helper with `SMAppService`, talks to it over XPC, and re-registers it
     when its code signature changes. Before every registration it checks who signed the helper and your app
     (`AWDLHelperSignature`).
-- **`awdl-helper`**, the root half: a launchd daemon of about 290 lines. It turns `awdl0` down or up
-  (`/sbin/ifconfig`, fixed arguments) and reports its state. Nothing else.
+- **`awdl-helper`**, the root half: a launchd daemon of about 350 lines, plus about 450 it shares with the app side
+  (`AWDLHelperProtocol`). It turns `awdl0` down or up (`/sbin/ifconfig`, fixed arguments) and reports its state.
+  Nothing else.
 - **`awdlctl`**, a command-line example and test bed: `status`, `monitor`, `register`, `down`, `up`,
   `run smart|always-off`.
 
@@ -80,7 +81,10 @@ off needs root.
   call the helper. The requirement comes from your running app's own signature, so development and release
   builds both pass without a hash in your code. An app signed ad hoc has no certificate to compare, so it fails
   (`.adHoc`) unless you pass `allowAdHoc: true` (a test bed on one Mac).
-- Even if all of that failed, a caller could only turn `awdl0` down or up.
+- **What that check can't stop:** it narrows the gap, it doesn't close it. A process that can write to your app's
+  bundle could still swap the helper file between the check and launchd starting it, and launchd would run that file
+  as root.
+- A caller that got past the client requirement could still only turn `awdl0` down or up.
 - **Safety switch:** if a connection that turned AWDL off goes away (the app quit, crashed, or closed it), the
   helper turns AWDL back on. A crashed app never leaves AirDrop broken.
 - The user approves the helper once in **System Settings › General › Login Items & Extensions**, and can switch it
@@ -89,8 +93,22 @@ off needs root.
 
 ## Embedding it
 
-1. Add the package and depend on `AWDLKit`.
-2. Build the `awdl-helper` product and put it in your app at `Contents/MacOS/awdl-helper`.
+1. Add the package and depend on `AWDLKit`. In Xcode: File › Add Package Dependencies, with the URL below. In a
+   `Package.swift`:
+
+   ```swift
+   dependencies: [
+       .package(url: "https://github.com/MajdiJ/lanscape-awdl-helper.git", from: "1.0.1"),
+   ],
+   targets: [
+       .executableTarget(name: "YourApp", dependencies: [
+           .product(name: "AWDLKit", package: "lanscape-awdl-helper"),
+       ]),
+   ]
+   ```
+
+2. Build the `awdl-helper` product (`swift build -c release --product awdl-helper` in a clone of this repo, at the
+   same version) and put it in your app at `Contents/MacOS/awdl-helper`.
 3. Add `Contents/Library/LaunchDaemons/<label>.plist`. [`scripts/make-test-app.sh`](scripts/make-test-app.sh)
    writes one, and the order of signing there is the reference:
    - sign the helper (with `--identifier <label>`)
