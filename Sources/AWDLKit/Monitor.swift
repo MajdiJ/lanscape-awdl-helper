@@ -21,15 +21,19 @@ public final class AWDLMonitor: @unchecked Sendable {
         public var llwUp: Bool?
         /// Traffic in use (the `UsageTracker` rule), or a Universal Control link open.
         public var inUse: Bool
+        /// Something really uses it, not only looks for a device or keeps a link open (`UsageTracker.busy`; links: `sessions`).
+        public var busy: Bool
         public var activity: UsageTracker.Activity
         /// Universal Control's open connections over awdl0.
         public var sessions = 0
 
-        public init(time: Date, awdlUp: Bool?, llwUp: Bool?, inUse: Bool, activity: UsageTracker.Activity, sessions: Int = 0) {
+        public init(time: Date, awdlUp: Bool?, llwUp: Bool?, inUse: Bool, activity: UsageTracker.Activity, sessions: Int = 0,
+                    busy: Bool? = nil) {
             self.time = time
             self.awdlUp = awdlUp
             self.llwUp = llwUp
             self.inUse = inUse
+            self.busy = busy ?? inUse
             self.activity = activity
             self.sessions = sessions
         }
@@ -121,7 +125,7 @@ public final class AWDLMonitor: @unchecked Sendable {
         let sessions = awdlUp == true ? AWDLSessions.count(interfaceIndex: Int(if_nametoindex(AWDLInterfaces.awdl))) : 0
         snapshot = Snapshot(time: time, awdlUp: awdlUp, llwUp: now[AWDLInterfaces.llw]?.up,
                             inUse: tracker.inUse(at: time) || sessions > 0, activity: tracker.activity(at: time),
-                            sessions: sessions)
+                            sessions: sessions, busy: tracker.busy(at: time))
         onUpdate?(snapshot, .tick)
     }
 }

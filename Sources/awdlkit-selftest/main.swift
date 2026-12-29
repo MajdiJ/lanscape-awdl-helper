@@ -26,6 +26,9 @@ struct World {
     var now: TimeInterval = 0
     var up = true
     var inUse = false
+    /// nil: as `inUse` (the policy's default).
+    var busy: Bool?
+    var linked = false
     var actions: [(TimeInterval, AWDLAction)] = []
 
     init(_ mode: AWDLMode, timing: AWDLPolicy.Timing = .init()) { policy = AWDLPolicy(mode: mode, timing: timing) }
@@ -35,16 +38,17 @@ struct World {
     /// One update; an action is carried out at once (like the helper would).
     @discardableResult
     mutating func step() -> AWDLAction? {
-        let a = policy.update(now: date, awdlUp: up, inUse: inUse)
+        let a = policy.update(now: date, awdlUp: up, inUse: inUse, busy: busy, linked: linked)
         if let a {
             actions.append((now, a))
             up = a == .up
-            _ = policy.update(now: date, awdlUp: up, inUse: inUse)  // the interface event that follows
+            _ = policy.update(now: date, awdlUp: up, inUse: inUse, busy: busy, linked: linked)  // the interface event that follows
         }
         return a
     }
 
     /// Steps once a second until `until` (inclusive); returns the actions taken meanwhile.
+    @discardableResult
     mutating func run(until end: TimeInterval) -> [(TimeInterval, AWDLAction)] {
         let before = actions.count
         while now < end {
@@ -116,15 +120,15 @@ test("smart: off as soon as managing starts, when nothing uses it") {
     check(w.policy.phase == .keptOff, "phase \(w.policy.phase)")
 }
 
-test("smart: woken by macOS and never used → off after 15 s, not before") {
+test("smart: woken by macOS and never used → off after 8 s, not before") {
     var w = World(.smart)
     w.policy.active = true
     w.step()
     w.now = 100
     w.macOSWakes()
-    check(w.run(until: 114).isEmpty, "turned off before 15 s")
-    let a = w.run(until: 115)
-    check(a.count == 1 && a[0].1 == .down && a[0].0 == 115, "not off at 15 s: \(a)")
+    check(w.run(until: 107).isEmpty, "turned off before 8 s")
+    let a = w.run(until: 108)
+    check(a.count == 1 && a[0].1 == .down && a[0].0 == 108, "not off at 8 s: \(a)")
 }
 
 test("smart: in use → stays on; off 30 s after use ends (quiet spells inside one use survive)") {
@@ -151,6 +155,17 @@ test("smart: already in use when managing starts (Sidecar) → left on") {
     w.inUse = false
     let a = w.run(until: 90)
     check(a.count == 1 && a[0].0 == 60, "not off 30 s after use: \(a)")
+}
+
+test("smart: background traffic as managing starts doesn't keep it on; a transfer does") {
+    var w = World(.smart)
+    (w.inUse, w.busy) = (true, false)
+    w.policy.active = true
+    check(w.step() == .down, "background traffic kept AWDL on at the start")
+    w = World(.smart)
+    (w.inUse, w.busy) = (true, true)
+    w.policy.active = true
+    check(w.step() == nil && w.run(until: 60).isEmpty, "cut a transfer under way at the start")
 }
 
 test("smart: never two offs within 5 s") {
@@ -218,9 +233,9 @@ test("smart: Allow for 5 minutes turns a paused AWDL on, then pauses it after th
     check(w.step() == .up, "allow didn't turn AWDL on")
     check(w.run(until: 309).isEmpty, "acted during the allowance")
     check(w.policy.phase == .allowed(until: w.t0.addingTimeInterval(310)), "phase \(w.policy.phase)")
-    check(w.run(until: 324).isEmpty, "paused before the idle wait after the allowance")
-    let a = w.run(until: 325)
-    check(a.count == 1 && a[0].1 == .down, "not paused 15 s after the allowance: \(a)")
+    check(w.run(until: 317).isEmpty, "paused before the idle wait after the allowance")
+    let a = w.run(until: 318)
+    check(a.count == 1 && a[0].1 == .down, "not paused 8 s after the allowance: \(a)")
 }
 
 test("smart: an allowance that ends while AWDL is in use leaves it on until it's done") {
@@ -440,6 +455,184 @@ test("finish: ends at once and restores") {
     check(w.policy.finish(awdlUp: false) == nil, "finish acted while not managing")
 }
 
+// MARK: - Smart: something that only keeps looking
+
+/// Smart, managing, AWDL off, then woken at 100 s by something that looks for a device and does no more.
+func looking() -> World {
+    var w = World(.smart)
+    w.policy.active = true
+    w.step()
+    w.now = 100
+    w.inUse = true
+    w.busy = false
+    w.macOSWakes()
+    return w
+}
+
+test("smart: something that only keeps looking is cut after 90 s, then kept off for a minute") {
+    var w = looking()
+    check(w.run(until: 189).isEmpty, "cut before 90 s")
+    let a = w.run(until: 190)
+    check(a.count == 1 && a[0].1 == .down && w.policy.isQuiet(now: w.date), "not cut at 90 s: \(a)")
+    w.now = 200
+    w.macOSWakes()
+    check(!w.up && w.policy.phase == .keptOff, "a wake in the quiet time stayed on")
+    w.now = 250
+    check(!w.policy.isQuiet(now: w.date), "still quiet after a minute")
+}
+
+test("smart: still looking after the quiet time → 30 s, then longer quiet times") {
+    var w = looking()
+    w.run(until: 190)
+    var quiet: [TimeInterval] = []
+    for _ in 0..<3 {
+        while w.policy.isQuiet(now: w.date) { w.now += 1 }
+        let start = w.now
+        w.macOSWakes()
+        check(w.run(until: start + 29).isEmpty, "cut before 30 s")
+        check(w.run(until: start + 30).count == 1, "not cut at 30 s")
+        var end = w.date
+        while w.policy.isQuiet(now: end) { end += 1 }
+        quiet.append(end.timeIntervalSince(w.date))
+    }
+    check(quiet == [120, 300, 300], "quiet times \(quiet)")
+}
+
+test("smart: looking again and again, a minute at a time, is cut too") {
+    var w = looking()
+    while w.now < 189 {
+        w.inUse = Int(w.now) % 62 < 60
+        w.now += 1
+        w.step()
+    }
+    w.inUse = true
+    check(w.run(until: 192).count == 1, "relinking kept AWDL on")
+}
+
+test("smart: real use is never cut, and a transfer after looking gets through") {
+    var w = looking()
+    w.run(until: 180)
+    w.busy = true
+    check(w.run(until: 2000).isEmpty, "cut while in real use")
+    w.busy = false
+    check(w.run(until: 2089).isEmpty, "cut before 90 s after real use")
+    check(w.run(until: 2090).count == 1, "not cut 90 s after real use")
+}
+
+test("smart: Allow ends the quiet time; it's forgotten 10 minutes on; a new session starts afresh") {
+    var w = looking()
+    w.run(until: 190)
+    w.policy.allow(now: w.date)
+    check(w.step() == .up && !w.policy.isQuiet(now: w.date), "Allow didn't end the quiet time")
+    w = looking()
+    w.run(until: 190)
+    w.now = 190 + 60 + 600
+    w.macOSWakes()
+    let start = w.now
+    check(w.run(until: start + 89).isEmpty, "an old quiet time still counts")
+    w = looking()
+    w.run(until: 190)
+    w.policy.active = false
+    w.run(until: 200)
+    w.policy.active = true
+    w.step()
+    check(!w.policy.isQuiet(now: w.date), "quiet carried over to a new session")
+}
+
+test("smart: without `busy`, everything in use is left on (as before)") {
+    var w = looking()
+    w.busy = nil
+    check(w.run(until: 3000).isEmpty, "cut without being told what's busy")
+}
+
+/// Smart that doesn't keep links, woken at 100 s; Universal Control links 2 s later.
+func linking(keeps: Bool) -> World {
+    var w = World(.smart)
+    w.policy.keepsLinks = keeps
+    w.policy.active = true
+    w.busy = false
+    w.step()
+    w.now = 100
+    w.macOSWakes()
+    w.run(until: 101)
+    w.linked = true
+    w.inUse = true
+    return w
+}
+
+test("smart: a Universal Control link that isn't kept is cut at once, without a quiet time") {
+    var w = linking(keeps: false)
+    let a = w.run(until: 102)
+    check(a.count == 1 && a[0].1 == .down, "not cut: \(a)")
+    check(!w.policy.isQuiet(now: w.date), "one link started a quiet time")
+    // An AirDrop from another device right after gets through.
+    w.linked = false
+    w.inUse = false
+    w.now = 110
+    w.macOSWakes()
+    w.now = 113
+    w.inUse = true
+    check(w.run(until: 160).isEmpty, "an AirDrop after a cut link was cut")
+}
+
+test("smart: a link that keeps being made again gets a quiet time") {
+    var w = linking(keeps: false)
+    w.run(until: 102)
+    for t in [108.0, 114] {
+        w.now = t
+        w.macOSWakes()
+        w.step()
+        check(!w.up, "a new link stayed on")
+    }
+    check(w.policy.isQuiet(now: w.date), "no quiet time after three links")
+}
+
+test("smart: a link never cuts a transfer or Sidecar; one there from the start is cut") {
+    var w = linking(keeps: false)
+    w.busy = true
+    check(w.run(until: 400).isEmpty, "cut a transfer because of a link")
+    w.busy = false
+    check(w.run(until: 401).count == 1, "link kept after the transfer")
+    w = World(.smart)
+    w.policy.keepsLinks = false
+    (w.busy, w.linked, w.inUse) = (false, true, true)
+    w.policy.active = true
+    check(w.step() == .down, "a link from before wasn't cut")
+}
+
+test("smart: a link that's kept stays however quiet it is; Allow lets one through either way") {
+    var w = linking(keeps: true)
+    check(w.run(until: 3000).isEmpty, "a kept link was cut")
+    w = linking(keeps: false)
+    w.run(until: 102)
+    w.policy.allow(now: w.date)
+    check(w.step() == .up, "Allow didn't turn it on")
+    check(w.run(until: 401).isEmpty, "a link was cut while allowed")
+    check(w.run(until: 402).count == 1, "the link was kept after the 5 minutes")
+}
+
+test("always off: never quiet") {
+    var w = World(.alwaysOff)
+    w.policy.active = true
+    w.busy = false
+    w.inUse = true
+    w.step()
+    check(w.run(until: 300).isEmpty && !w.policy.isQuiet(now: w.date), "always off went quiet")
+}
+
+test("usage: busy is Sidecar or a transfer, not looking") {
+    let t = Date(timeIntervalSince1970: 0)
+    func tracker(_ bytes: (Int) -> (UInt64, UInt64)) -> UsageTracker {
+        var u = UsageTracker()
+        for s in 0..<30 { u.record(at: t.addingTimeInterval(Double(s)), awdlBytes: bytes(s).0, llwBytes: bytes(s).1) }
+        return u
+    }
+    let end = t.addingTimeInterval(29)
+    check(!tracker { _ in (20_000, 0) }.busy(at: end), "an open picker is busy")
+    check(tracker { _ in (300_000, 0) }.busy(at: end), "a transfer isn't busy")
+    check(tracker { _ in (0, 500_000) }.busy(at: end), "Sidecar isn't busy")
+}
+
 test("install location: only a copy directly in /Applications, writable, not translocated") {
     check(AWDLInstallLocation.isInstalled(path: "/Applications/Lanscape.app", readOnly: false), "/Applications refused")
     check(!AWDLInstallLocation.isInstalled(path: "/Applications/Lanscape.app", readOnly: true), "read-only volume accepted")
@@ -464,7 +657,7 @@ test("install location: near misses") {
 
 test("defaults: the timings and the in-use rule the README describes") {
     let t = AWDLPolicy.Timing()
-    check(t.idleGrace == 15 && t.afterUse == 30 && t.minDownInterval == 5, "smart timings \(t)")
+    check(t.idleGrace == 8 && t.afterUse == 30 && t.minDownInterval == 5, "smart timings \(t)")
     check(t.restoreDelay == 5 && t.allowFor == 300, "restore / allow timings \(t)")
     check(t.retryCount == 3 && t.retryWindow == 30, "retry rule \(t)")
     let r = UsageTracker.Rule()

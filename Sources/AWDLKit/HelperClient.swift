@@ -102,6 +102,23 @@ public final class AWDLHelperClient: @unchecked Sendable {
         return service.status
     }
 
+    /// `register()`, tried again for a few seconds. Straight after unregistering, macOS can still hold the
+    /// helper as disabled and refuse ("Operation not permitted", its log: "Job is not allowed to bootstrap"),
+    /// measured 30 ms after. Files that don't pass `signature` aren't tried again. Throws the last error.
+    @discardableResult
+    public func registerWhenReady(retryAfter delays: [TimeInterval] = [0.25, 0.5, 1, 2, 4]) async throws -> SMAppService.Status {
+        for delay in delays {
+            do {
+                let status = try register()
+                if status == .enabled || status == .requiresApproval { return status }
+            } catch let error as AWDLHelperError {
+                throw error
+            } catch {}
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+        return try register()
+    }
+
     public func unregister() async throws {
         disconnect()
         guard installed else { return }
@@ -135,7 +152,8 @@ public final class AWDLHelperClient: @unchecked Sendable {
     /// launchd keeps the code signature it saw at registration, and won't start a helper whose signature
     /// has changed since (an update signed differently, a new certificate): "spawn failed", EX_CONFIG.
     /// Call at launch with the id stored after the last registration; when the helper's signature is
-    /// different (and it's registered), this unregisters and registers again. Store the id it returns.
+    /// different (and it's registered), this unregisters and registers again (`registerWhenReady`). Store the id
+    /// it returns. Throws when macOS won't register it again: it's then not registered, so don't store an id.
     ///
     /// With a `signature`, a registered helper is checked every time, changed or not (the stored id is only
     /// the app's own record): when it doesn't pass, it's unregistered and this throws `.damaged` (or `.adHoc`).
@@ -147,7 +165,7 @@ public final class AWDLHelperClient: @unchecked Sendable {
         guard let current, current != registeredID else { return current }
         if registered {
             try? await unregister()
-            _ = try? register()
+            try await registerWhenReady()
         }
         return current
     }

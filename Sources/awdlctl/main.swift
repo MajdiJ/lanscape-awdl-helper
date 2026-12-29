@@ -104,7 +104,8 @@ final class Runner {
     }
 
     func step(_ snapshot: AWDLMonitor.Snapshot) {
-        let action = policy.update(now: Date(), awdlUp: snapshot.awdlUp == true, inUse: snapshot.inUse)
+        let action = policy.update(now: Date(), awdlUp: snapshot.awdlUp == true, inUse: snapshot.inUse, busy: snapshot.busy,
+                                   linked: snapshot.sessions > 0)
         if policy.phase != lastPhase {
             say("phase: \(describe(policy.phase))")
             lastPhase = policy.phase

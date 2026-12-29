@@ -69,5 +69,9 @@ public struct UsageTracker: Sendable {
 
     public func inUse(at time: Date) -> Bool { activity(at: time).activeSeconds >= rule.activeSeconds }
 
+    /// Something really uses AWDL: Sidecar or a transfer. Not discovery (an open AirDrop picker, a device
+    /// looking for others) or a Universal Control link (its connections: `AWDLSessions`).
+    public func busy(at time: Date) -> Bool { activity(at: time).likelyFeature != .nearbyDevices }
+
     public mutating func reset() { seconds.removeAll() }
 }

@@ -32,8 +32,11 @@ off needs root.
     Control and Sidecar move data in most.
   - **`AWDLPolicy`**: the decisions, as plain logic with the time passed in. Two modes:
     - **smart:** off while needed. If macOS turns AWDL back on, it's left on while it's in use (an AirDrop
-      transfer, Universal Control, Sidecar) and turned off 30 s after it stops (quiet spells inside one AirDrop can pass 10 s). If nothing uses it within 15 s, it
-      goes off again. `pauseNow()` skips the wait while nothing uses it.
+      transfer, Universal Control, Sidecar) and turned off 30 s after it stops (quiet spells inside one AirDrop can pass 10 s). If nothing uses it within 8 s, it
+      goes off again. `pauseNow()` skips the wait while nothing uses it. Something that only keeps looking for a
+      device (`busy: false`) is cut after 90 s, and AWDL is then kept off for 1, 2, then 5 minutes at a time whatever asks; `allow(now:)` ends that.
+      As managing starts, only something `busy` keeps it on.
+      With `keepsLinks` false, a Universal Control link is cut at once (an iPad nearby links by itself when it's unlocked).
     - **alwaysOff:** off while needed, whatever asks. `allow(now:)` hands it back to macOS for 5 minutes (a waiting
       AirDrop then goes through); `allowUntilInactive()` until `active` goes false. It also notices when something keeps asking.
 
@@ -151,6 +154,8 @@ monitor.start()
    (the helper's safety switch also covers a crash). To take the helper away, call `unregister()`.
 7. At launch, call `reregisterIfChanged(helperExecutable:registeredID:)` with the id you stored last time. Otherwise
    launchd refuses to start a helper whose signature changed in an update ("spawn failed", `EX_CONFIG`). It
+   waits for macOS, which refuses to register a helper again just after it was unregistered (`registerWhenReady`),
+   and throws if it still can't: don't store an id then, and try again. It
    throws `.damaged` (and unregisters) when the registered helper no longer passes the signature check.
 
 Ad-hoc signed builds have no team, so their requirement is the identifier alone, which anyone can copy. The

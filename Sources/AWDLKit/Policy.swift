@@ -8,7 +8,8 @@ public enum AWDLMode: String, Sendable, CaseIterable, Codable {
     /// Don't touch AWDL.
     case leaveOn
     /// Off while needed; if macOS turns it back on, let it run while it's in use and turn it off again
-    /// once it's done (or straight away if nothing uses it). The user can also allow it for a while.
+    /// once it's done (or straight away if nothing uses it). Something that only keeps looking for a device
+    /// is cut after a while. The user can also allow it for a while.
     case smart
     /// Off while needed, whatever asks for it (except while the user has allowed it for a while).
     case alwaysOff
@@ -36,12 +37,23 @@ public enum AWDLAction: Equatable, Sendable {
 public struct AWDLPolicy: Sendable {
     public struct Timing: Sendable, Equatable {
         /// smart: woken by macOS and never in use for this long → off.
-        public var idleGrace: TimeInterval = 15
+        /// (An AirDrop from another device shows as in use within 3–5 s, measured.)
+        public var idleGrace: TimeInterval = 8
         /// smart: was in use, and hasn't been for this long → off. Long enough for the quiet spells
         /// inside one use: an AirDrop from a device on another account (a Pixel, measured) goes quiet
         /// for more than 10 s partway through, and is lost if AWDL goes off then. (60 s at first;
         /// 30 s keeps three times that margin and gives the picture back sooner.)
         public var afterUse: TimeInterval = 30
+        /// smart: kept on only by something looking for a device (`busy` false), for this
+        /// long → off, and a quiet time starts. Longer than AirDrop's wait for an answer (a minute).
+        public var lookingLimit: TimeInterval = 90
+        /// smart: the same, once it has been cut before and nothing has really used AWDL since.
+        public var lookingLimitAgain: TimeInterval = 30
+        /// smart: the quiet times, during which macOS waking AWDL is undone at once: the first, the second…
+        /// (the last one repeats).
+        public var quietTimes: [TimeInterval] = [60, 120, 300]
+        /// smart: this long after a quiet time without another, the next starts from the first again.
+        public var quietForgotten: TimeInterval = 600
         /// smart: at most one "off" this often, so it can't flap against a feature starting up.
         public var minDownInterval: TimeInterval = 5
         /// After `active` goes false: how long to wait before restoring.
@@ -76,6 +88,10 @@ public struct AWDLPolicy: Sendable {
     /// Whether smooth Wi-Fi is needed now (the app decides: e.g. something is streaming over Wi-Fi).
     public var active = false
 
+    /// smart: a Universal Control link (`linked`) counts as use, for as long as it's there. When false, it's cut
+    /// at once unless something is `busy`: a device nearby can link by itself, just by being unlocked.
+    public var keepsLinks = true
+
     public private(set) var phase: Phase = .notManaging
     public var isManaging: Bool { managing }
     /// smart, `onIdle`: something used AWDL and stopped; it goes off `afterUse` after (not `idleGrace`).
@@ -96,6 +112,9 @@ public struct AWDLPolicy: Sendable {
     private var allowWantsUp = false
     private var restoreAt: Date?
     private var wakes: [Date] = []
+    private var lastBusy: Date?
+    private var quietUntil: Date?
+    private var quietCount = 0
     private var pauseWanted = false
 
     public init(mode: AWDLMode = .leaveOn, timing: Timing = Timing()) {
@@ -118,6 +137,7 @@ public struct AWDLPolicy: Sendable {
         guard managing else { return }
         downSentAt = nil
         pauseWanted = false
+        endQuiet()
         allowUntil = until
         allowWantsUp = true
     }
@@ -153,8 +173,24 @@ public struct AWDLPolicy: Sendable {
     /// Something keeps asking for AWDL while it's kept off.
     public func retrying(now: Date) -> Bool { wakeAttempts(now: now) >= timing.retryCount }
 
-    /// What to do now. `awdlUp`: awdl0's state; `inUse`: the `UsageTracker` rule.
-    public mutating func update(now: Date, awdlUp: Bool, inUse: Bool) -> AWDLAction? {
+    /// smart: something kept looking for a device without really using AWDL, so it's kept off for a while
+    /// whatever asks. `allow` ends it.
+    public func isQuiet(now: Date) -> Bool {
+        guard managing, mode == .smart, let until = quietUntil else { return false }
+        return now < until
+    }
+
+    private mutating func endQuiet() {
+        quietUntil = nil
+        quietCount = 0
+    }
+
+    /// What to do now. `awdlUp`: awdl0's state; `inUse`: the `UsageTracker` rule; `busy`: something really
+    /// uses it (`UsageTracker.busy`), not only looks for a device. Left out, everything
+    /// in use counts as busy, and smart never cuts it. `linked`: Universal Control is linked (see `keepsLinks`).
+    public mutating func update(now: Date, awdlUp: Bool, inUse: Bool, busy: Bool? = nil, linked: Bool = false) -> AWDLAction? {
+        let cutLink = linked && !keepsLinks && busy != true
+        let busy = !cutLink && (busy ?? inUse || linked)
         let woke = lastSeenUp == false && awdlUp
         let wasKeptOff = phase == .keptOff
         lastSeenUp = awdlUp
@@ -184,12 +220,15 @@ public struct AWDLPolicy: Sendable {
             firstLook = true
             upSince = awdlUp ? now : nil
             everInUse = false
+            lastBusy = nil
+            endQuiet()
             wakes = []
         }
 
         if woke {
             upSince = now
             everInUse = false
+            lastBusy = nil
             if wasKeptOff && allowUntil == nil { wakes.append(now) }
         }
         wakes.removeAll { now.timeIntervalSince($0) > timing.retryWindow }
@@ -205,6 +244,7 @@ public struct AWDLPolicy: Sendable {
             allowUntil = nil
             upSince = awdlUp ? now : nil
             everInUse = false
+            lastBusy = nil
         }
 
         // Just turned it off, and the interface hasn't caught up yet: still kept off (not a wake, not
@@ -231,6 +271,29 @@ public struct AWDLPolicy: Sendable {
             firstLook = false
             return turnOff(now: now, limited: false)
         case .smart:
+            if busy {
+                lastBusy = now
+                endQuiet()
+            } else if let until = quietUntil {
+                // Quiet: whatever woke it, off again at once.
+                if now < until { return turnOff(now: now, limited: false) }
+                if now.timeIntervalSince(until) >= timing.quietForgotten { endQuiet() }
+            }
+            // A link that isn't wanted: off at once; when it keeps being made again, a quiet time too.
+            if cutLink, !retrying(now: now) { return turnOff(now: now, limited: false) }
+            if inUse || cutLink, !busy {
+                let limit = quietCount == 0 ? timing.lookingLimit : timing.lookingLimitAgain
+                if cutLink || now.timeIntervalSince(lastBusy ?? since) >= limit, !timing.quietTimes.isEmpty {
+                    quietUntil = now.addingTimeInterval(timing.quietTimes[min(quietCount, timing.quietTimes.count - 1)])
+                    quietCount += 1
+                    return turnOff(now: now, limited: false)
+                }
+            }
+            if firstLook, !busy {
+                // Managing just started, and nothing really uses it (perhaps only background traffic): off now.
+                firstLook = false
+                return turnOff(now: now, limited: false)
+            }
             if inUse {
                 // In use (also when it was already in use as managing started, e.g. Sidecar): leave it.
                 everInUse = true
@@ -239,9 +302,8 @@ public struct AWDLPolicy: Sendable {
                 phase = .inUse
                 return nil
             }
-            if firstLook || pauseWanted {
-                // Managing just started, or the user asked, and nothing uses it: off now.
-                firstLook = false
+            if pauseWanted {
+                // The user asked, and nothing uses it: off now.
                 pauseWanted = false
                 return turnOff(now: now, limited: false)
             }
@@ -262,6 +324,7 @@ public struct AWDLPolicy: Sendable {
         downSentAt = now
         upSince = nil
         everInUse = false
+        lastBusy = nil
         phase = .keptOff
         return .down
     }
@@ -275,6 +338,8 @@ public struct AWDLPolicy: Sendable {
         pauseWanted = false
         upSince = nil
         everInUse = false
+        lastBusy = nil
+        endQuiet()
         wakes = []
         phase = .notManaging
         // Back to how it was: on if it was on. (If it was off and macOS has since turned it on, leave it.)
